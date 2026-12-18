@@ -9,7 +9,7 @@ import time
 from flask import Blueprint, Response, jsonify, request
 from werkzeug.utils import secure_filename
 
-from . import analysis_guide, attempts, config, datasets, db, projects, revisions
+from . import analysis_guide, config, db, projects
 from .jobs import JOBS, sse
 
 
@@ -74,12 +74,14 @@ def create_blueprint():
     def list_datasets(pid):
         if not _project(pid):
             return _error("not_found", "Project not found.", 404)
+        from . import datasets
         return jsonify({"items": datasets.list_datasets(pid)})
 
     @bp.post("/projects/<pid>/imports")
     def import_dataset(pid):
         if not _project(pid):
             return _error("not_found", "Project not found.", 404)
+        from . import datasets, revisions
         uploaded = request.files.get("file")
         if not uploaded:
             return _error("missing_file", "Choose a data file.", 400)
@@ -103,6 +105,7 @@ def create_blueprint():
 
     @bp.get("/projects/<pid>/datasets/<did>/versions")
     def versions(pid, did):
+        from . import revisions
         try:
             return jsonify({"items": revisions.list_versions(pid, did)})
         except KeyError as exc:
@@ -110,6 +113,7 @@ def create_blueprint():
 
     @bp.post("/projects/<pid>/datasets/<did>/versions")
     def transform(pid, did):
+        from . import revisions
         body = request.get_json(silent=True) or {}
         try:
             row = revisions.transform(pid, did, body.get("parent_id"),
@@ -122,6 +126,7 @@ def create_blueprint():
 
     @bp.get("/projects/<pid>/datasets/<did>/versions/<vid>/preview")
     def preview(pid, did, vid):
+        from . import datasets, revisions
         row = revisions.get_version(pid, did, vid)
         if not row:
             return _error("not_found", "Dataset version not found.", 404)
@@ -145,6 +150,7 @@ def create_blueprint():
 
     @bp.get("/projects/<pid>/datasets/<did>/dictionary")
     def get_dictionary(pid, did):
+        from . import revisions
         try:
             return jsonify(revisions.dictionary(pid, did, request.args.get("revision_id")))
         except KeyError as exc:
@@ -152,6 +158,7 @@ def create_blueprint():
 
     @bp.post("/projects/<pid>/datasets/<did>/dictionary-revisions")
     def set_dictionary(pid, did):
+        from . import revisions
         body = request.get_json(silent=True) or {}
         try:
             row = revisions.create_dictionary(pid, did, body.get("payload") or {},
@@ -166,6 +173,7 @@ def create_blueprint():
 
     @bp.post("/projects/<pid>/analysis/compatible")
     def compatible(pid):
+        from . import revisions
         body = request.get_json(silent=True) or {}
         try:
             dictionary = revisions.dictionary(pid, body.get("dataset"),
@@ -184,6 +192,7 @@ def create_blueprint():
     def preflight(pid):
         if not _project(pid):
             return _error("not_found", "Project not found.", 404)
+        from . import attempts
         try:
             return jsonify(attempts.preflight(pid, request.get_json(silent=True) or {}))
         except attempts.Conflict as exc:
@@ -193,6 +202,7 @@ def create_blueprint():
 
     @bp.post("/projects/<pid>/analysis-attempts")
     def submit_attempt(pid):
+        from . import attempts
         try:
             row = attempts.submit(pid, request.get_json(silent=True) or {},
                                   request.headers.get("Idempotency-Key"))
@@ -206,10 +216,12 @@ def create_blueprint():
 
     @bp.get("/projects/<pid>/analysis-attempts")
     def list_attempts(pid):
+        from . import attempts
         return jsonify({"items": attempts.listing(pid, request.args.get("limit", 100))})
 
     @bp.get("/projects/<pid>/analysis-attempts/<aid>")
     def attempt_detail(pid, aid):
+        from . import attempts
         try:
             return jsonify(attempts.detail(pid, aid))
         except KeyError as exc:

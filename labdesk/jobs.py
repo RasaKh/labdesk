@@ -87,8 +87,8 @@ class Ctl:
 
 class Job:
     def __init__(self, kind, title, fn, spec=None, meta=None, project_id=None,
-                 attempt_id=None, on_finish=None):
-        self.id = uuid.uuid4().hex[:12]
+                 attempt_id=None, on_finish=None, job_id=None):
+        self.id = job_id or uuid.uuid4().hex[:12]
         self.kind = kind
         self.title = title
         self.fn = fn
@@ -135,7 +135,8 @@ class Job:
     def log(self, line):
         with self._lock:
             self.lines.append(str(line))
-        BUS.publish({"type": "log", "job": self.id, "line": str(line)})
+        BUS.publish({"type": "log", "job": self.id, "project_id": self.project_id,
+                     "line": str(line)})
         self._persist("log", {"line": str(line)[-4000:]})
 
     def set_progress(self, pct, note=None):
@@ -239,8 +240,8 @@ class JobManager:
             self.jobs.pop(jid, None)
 
     def submit(self, kind, title, fn, spec=None, meta=None, project_id=None,
-               attempt_id=None, on_finish=None):
-        job = Job(kind, title, fn, spec, meta, project_id, attempt_id, on_finish)
+               attempt_id=None, on_finish=None, job_id=None):
+        job = Job(kind, title, fn, spec, meta, project_id, attempt_id, on_finish, job_id=job_id)
         try:
             db.insert("job", {
                 "id": job.id, "project_id": job.project_id,

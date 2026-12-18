@@ -699,6 +699,9 @@ def anova_factorial(df, roles, params, ctl=None):
     factors = roles.get("factors", [])
     if len(factors) < 2:
         raise ValueError("Factorial ANOVA needs at least two factors.")
+    typ = int(params.get("ss_type", 2))
+    if typ not in (1, 2, 3):
+        raise ValueError("ss_type must be 1, 2, or 3.")
     cols = [dv] + factors
     sub = df[cols].copy()
     sub[dv] = pd.to_numeric(sub[dv], errors="coerce")
@@ -706,22 +709,31 @@ def anova_factorial(df, roles, params, ctl=None):
     if len(sub) <= len(factors) + 1:
         raise ValueError("Too few complete observations for factorial ANOVA.")
 
-    qdv = f'Q("{dv}")'
-    terms = [f'C(Q("{f}"))' for f in factors]
+    # Fixed internal names keep arbitrary column labels out of Patsy formulas.
+    fnames = [f"f{i}" for i in range(len(factors))]
+    fit_df = pd.DataFrame({"y": sub[dv].to_numpy()})
+    for fn, f in zip(fnames, factors):
+        fit_df[fn] = sub[f].astype(str).to_numpy()
+    terms = [f"C({fn})" for fn in fnames]
     rhs = " * ".join(terms) if params.get("interactions", True) else " + ".join(terms)
-    model = smf.ols(f"{qdv} ~ {rhs}", data=sub).fit()
-    typ = int(params.get("ss_type", 2))
+    model = smf.ols(f"y ~ {rhs}", data=fit_df).fit()
     table = sm.stats.anova_lm(model, typ=typ)
     resid_ss = float(table.loc["Residual", "sum_sq"])
+    fmap = {f"C({fn})": f for fn, f in zip(fnames, factors)}
     rows = []
     for term, r in table.iterrows():
         if term == "Residual":
             rows.append({"source": "Residual", "ss": resid_ss,
                          "df": float(r["df"]), "ms": float(resid_ss / r["df"])})
             continue
+        term_str = str(term)
+        if term_str == "Intercept":
+            source = "Intercept"
+        else:
+            source = ":".join(fmap.get(part, part) for part in term_str.split(":"))
         ss = float(r["sum_sq"])
         effect = ss / (ss + resid_ss) if ss + resid_ss else np.nan
-        rows.append({"source": str(term), "ss": ss, "df": float(r["df"]),
+        rows.append({"source": source, "ss": ss, "df": float(r["df"]),
                      "F": float(r["F"]), "p": float(r["PR(>F)"]),
                      "partial_eta_squared": float(effect)})
 
@@ -743,11 +755,13 @@ def anova_factorial(df, roles, params, ctl=None):
            "sentence": f"Factorial ANOVA fitted to {len(sub)} complete observations; see the term table for main effects and interactions."}
     posthoc = params.get("posthoc", "none")
     if posthoc != "none":
-        tmp = sub.copy()
-        tmp["__cell__"] = tmp[factors].astype(str).agg(" × ".join, axis=1)
+        tmp = pd.DataFrame({
+            "__y__": sub[dv].to_numpy(),
+            "__cell__": sub[factors].astype(str).agg(" × ".join, axis=1).to_numpy(),
+        })
         how = "tukey" if posthoc == "tukey" else "t"
         correction = posthoc if posthoc in ("holm", "bonferroni") else "holm"
-        comps, label = _posthoc(tmp, dv, "__cell__", how, correction)
+        comps, label = _posthoc(tmp, "__y__", "__cell__", how, correction)
         out["comparisons"] = comps
         out["posthoc_label"] = label + " across observed factor combinations"
     return out

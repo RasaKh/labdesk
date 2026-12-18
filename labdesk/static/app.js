@@ -3,7 +3,7 @@
 const $=(s,r=document)=>r.querySelector(s), $$=(s,r=document)=>[...r.querySelectorAll(s)];
 const el=(t,c,h)=>{const e=document.createElement(t); if(c)e.className=c;
   if(h!==undefined)e.innerHTML=h; return e;};
-const esc=s=>String(s==null?'':s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+const esc=s=>String(s==null?'':s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const num=(v,d=3)=>v==null||v!==v?'—':(Math.abs(v)<0.0001&&v!==0?v.toExponential(2):Number(v).toFixed(d));
 
 
@@ -111,8 +111,8 @@ function columnsOfKind(kind){
   const d=STATE.dsMeta.dictionary||{};
   if(kind==='any') return Object.keys(d);
   const want={continuous:['continuous'],categorical:['categorical','binary','ordinal'],
-    binary:['binary'],ordinal:['ordinal','binary'],id:['id','categorical','text'],
-    time:['time','continuous'],event:['binary','ordinal']}[kind]||[kind];
+    binary:['binary'],ordinal:['ordinal'],id:['id','categorical','text'],
+    time:['time'],event:['event','binary']}[kind]||[kind];
   return Object.keys(d).filter(c=>want.includes(d[c].kind));
 }
 
@@ -162,13 +162,15 @@ function field(p, value, onChange){
       input.oninput=()=>set(input.value); f.appendChild(input); break; }
     default: {
       input=el('input');
-      input.type=(p.type==='number'||p.type==='int')?'number':'text';
+      input.type=(p.type==='number'||p.type==='int')?'number':(p.type==='password'?'password':'text');
       if(p.step)input.step=p.step; else if(p.type==='number')input.step='any';
       if(p.min!=null)input.min=p.min; if(p.max!=null)input.max=p.max;
       if(p.placeholder)input.placeholder=p.placeholder;
       input.value=value==null?'':value;
-      input.oninput=()=>set(input.value===''?null:
+      const handler=()=>set(input.value===''?null:
         (p.type==='int'?parseInt(input.value):p.type==='number'?parseFloat(input.value):input.value));
+      if(p.commit==='change') input.onchange=handler;
+      else input.oninput=handler;
       f.appendChild(input);
     }
   }
@@ -310,17 +312,16 @@ function md(src){
       '<a class="xlink" data-entry="$2">$1</a>');
   const flush=()=>{ if(para.length){ out+='<p>'+inline(para.join(' '))+'</p>'; para=[]; } };
   const closeList=()=>{ if(listType){ out+='</'+listType+'>'; listType=null; } };
-  for(let raw of lines){
-    const l=raw.trimEnd();
+  for(let i=0; i<lines.length; i++){
+    const l=lines[i].trimEnd();
     if(/^\s*$/.test(l)){ flush(); closeList(); if(inTable){out+='</tbody></table></div>';inTable=false;} continue; }
     if(/^```/.test(l)){
       flush(); closeList();
-      if(out.endsWith('</pre>')) continue;
-      const i=lines.indexOf(raw); let buf=[];
-      for(let j=i+1;j<lines.length && !/^```/.test(lines[j]);j++){ buf.push(lines[j]); lines[j]='\u0000'; }
+      if(inTable){out+='</tbody></table></div>';inTable=false;}
+      let buf=[];
+      for(i=i+1; i<lines.length && !/^```/.test(lines[i]); i++) buf.push(lines[i]);
       out+='<pre class="term">'+esc(buf.join('\n'))+'</pre>'; continue;
     }
-    if(l==='\u0000') continue;
     if(/^\|/.test(l)){
       flush(); closeList();
       const cells=l.split('|').slice(1,-1).map(c=>c.trim());
@@ -891,7 +892,7 @@ async function paneData(w){
   const pw=el('div','tablewrap'); const pt=el('table');
   pt.innerHTML='<tr>'+cols.map(c=>`<th>${esc(c)}</th>`).join('')+'</tr>';
   (STATE.dsMeta.preview||[]).slice(0,60).forEach(r=>{
-    pt.appendChild(el('tr',null,'<tr>'+cols.map(c=>
+    pt.appendChild(el('tr',null,cols.map(c=>
       `<td class="mono" style="font-size:10.5px">${esc(r[c])}</td>`).join('')));
   });
   pw.appendChild(pt); b3.appendChild(pw);
@@ -1083,11 +1084,11 @@ async function preflight(){
     r.errors.forEach(e=>g.appendChild(el('div','note err',esc(e))));
   if(r.checks&&r.checks.length){
     const strip=el('div','gate');
-    r.checks.forEach(c=>strip.appendChild(el('div','lozenge '+c.state,
+    r.checks.forEach(c=>strip.appendChild(el('div','lozenge '+esc(c.state),
       `<span class="dot"></span>${esc(c.label)}`)));
     g.appendChild(strip);
     r.checks.filter(c=>c.state!=='pass').forEach(c=>{
-      const d=el('div','checkdetail '+c.state,
+      const d=el('div','checkdetail '+esc(c.state),
         `<b>${esc(c.label)}</b> — ${esc(c.detail)}`+
         (c.fix?`<span class="fix">→ ${esc(c.fix)}</span>`:''));
       g.appendChild(d);
@@ -1096,8 +1097,8 @@ async function preflight(){
   if(r.multiplicity_nag)
     g.appendChild(el('div','note',
       `${r.prior_runs} tests have already been run on this dataset. `+
-      `At alpha ${BOOT.config.alpha} the chance of at least one false positive is now `+
-      `${((1-Math.pow(1-BOOT.config.alpha,r.prior_runs))*100).toFixed(0)}%.`));
+      `At alpha ${esc(BOOT.config.alpha)} the chance of at least one false positive is now `+
+      `${((1-Math.pow(1-Number(BOOT.config.alpha),r.prior_runs))*100).toFixed(0)}%.`));
   if(r.code) STATE.code=r.code;
   renderInspector();
 }
@@ -1341,7 +1342,7 @@ function paneFigures(w){
   b.appendChild(strip);
   if(!STATE.plot) return;
   const entry=BOOT.plots.entries[STATE.plot];
-  const [p2,b2]=panel(entry.label, null, stainOf(entry.group)); p2.id='test-parameters'; w.appendChild(p2);
+  const [p2,b2]=panel(entry.label, null, stainOf(entry.group)); p2.id='plot-parameters'; w.appendChild(p2);
   if(entry.blurb) b2.appendChild(el('div','hint',esc(entry.blurb)));
   const grid=el('div','cols');
   const left=el('div'), right=el('div');
@@ -1364,7 +1365,8 @@ function paneFigures(w){
     const img=el('img'); img.src=r.url+'&t='+Date.now(); box.appendChild(img);
     out.appendChild(box);
     const dl=el('a','btn','Download '+esc(r.name));
-    dl.href='/api/download?path='+encodeURIComponent(r.path); dl.style.marginTop='8px';
+    dl.href=r.download_url || ('/api/download?path='+encodeURIComponent(r.path)+(STATE.activeProject?'&project='+encodeURIComponent(STATE.activeProject):''));
+    dl.style.marginTop='8px';
     out.appendChild(dl);
   };
   b2.append(draw,out);
@@ -1542,7 +1544,7 @@ function paneScreen(w){
     revs.forEach(r=>{
       const on=STATE.reviewer===r.id;
       const c=el('div','chip'+(on?' on':''),
-        `<span class="tool-tag ${r.colour}" style="border:0;background:none;padding:0;margin-right:6px">`+
+        `<span class="tool-tag ${esc(r.colour)}" style="border:0;background:none;padding:0;margin-right:6px">`+
         `${esc(r.initials)}</span>${esc(r.name)}`+
         `<span style="opacity:.6;margin-left:7px">${r.decisions}</span>`);
       c.onclick=()=>{ STATE.reviewer=r.id; drawReviewers(); loadQueue(); };
@@ -1580,6 +1582,7 @@ function paneScreen(w){
       }
     }
   };
+  STATE._refreshReviewers = drawReviewers;
 
   const [p,b]=panel('Screening'); w.appendChild(p);
   const bar=el('div','inline');
@@ -1705,6 +1708,7 @@ async function loadQueue(){
 }
 
 function showCurrent(){
+  STATE.reason=null;
   const area=$('#screen-area'); if(!area) return;
   $$('.record',area).forEach(n=>n.remove());
   $$('.note',area).forEach(n=>n.remove());
@@ -1719,19 +1723,55 @@ function showCurrent(){
   const skip=el('button','ghost','skip '); skip.appendChild(el('kbd',null,'s'));
   skip.onclick=()=>{ STATE.qi++; showCurrent(); };
   actions.appendChild(skip);
-  const sel=el('select'); sel.appendChild(el('option',null,'reason (for exclusions)'));
-  (STATE.reasons||[]).forEach(x=>{const o=el('option',null,x); o.value=x; sel.appendChild(o);});
-  sel.onchange=()=>{ STATE.reason=sel.value; };
+  const sel=el('select');
+  const opt0=el('option',null,'reason (for exclusions)'); opt0.value=''; sel.appendChild(opt0);
+  (STATE.reasons||[]).forEach(x=>{const o=el('option',null,esc(x)); o.value=x; sel.appendChild(o);});
+  sel.onchange=()=>{ STATE.reason=sel.value||null; };
   actions.appendChild(sel);
   const card=recordCard(r, actions);
   // Outside blind mode, what the others said rides along with the record.
   if(r.others && r.others.length){
     const strip=el('div'); strip.style.marginTop='6px';
     r.others.forEach(o=>strip.appendChild(
-      el('span','tag '+(o.colour||'silver'), esc(o.initials+': '+o.decision))));
+      el('span','tag '+esc(o.colour||'silver'), esc(o.initials+': '+o.decision))));
     card.insertBefore(strip, card.querySelector('.abs')||null);
   }
   area.appendChild(card);
+}
+
+async function judge(decision){
+  const r=STATE.queue && STATE.queue[STATE.qi];
+  if(!r) return;
+  if(!STATE.reviewer) return toast('Choose a reviewer first.','err');
+  const reason=decision==='exclude'?(STATE.reason||null):null;
+  try{
+    await api('/api/screen/decide',{method:'POST',body:JSON.stringify({
+      record_id:r.id, decision, stage:STATE.stage,
+      reviewer:STATE.reviewer, reason
+    })});
+  }catch(e){
+    toast(e.message||'Could not save decision.','err'); return;
+  }
+  STATE.reason=null;
+  STATE.qi++;
+  if(STATE.qi>=STATE.queue.length) await loadQueue();
+  else showCurrent();
+  STATE._refreshReviewers?.();
+}
+
+async function doUndo(){
+  if(!STATE.reviewer) return toast('Choose a reviewer first.','err');
+  let res;
+  try{
+    res=await api('/api/screen/undo',{method:'POST',body:JSON.stringify({
+      stage:STATE.stage, reviewer:STATE.reviewer
+    })});
+  }catch(e){
+    toast(e.message||'Could not undo.','err'); return;
+  }
+  toast(res.ok?('Undid: '+res.undone):(res.message||'Nothing to undo'), res.ok?'ok':'');
+  await loadQueue();
+  STATE._refreshReviewers?.();
 }
 
 // Synthesis -------------------------------------------------------------
@@ -1846,7 +1886,8 @@ function paneReport(w){
     body:JSON.stringify({dataset:STATE.dataset})});
     bo.innerHTML='';
     const a=el('a','btn',`Download (${r.n_runs} runs, ${r.size_kb} kB)`);
-    a.href='/api/download?path='+encodeURIComponent(r.path); bo.appendChild(a); };
+    a.href=r.download_url || ('/api/download?path='+encodeURIComponent(r.path)+(STATE.activeProject?'&project='+encodeURIComponent(STATE.activeProject):''));
+    bo.appendChild(a); };
   b4.append(mkb,bo);
 }
 
@@ -1950,8 +1991,11 @@ function paneSettings(w){
       };
     keys.forEach(k=>{
       const v=BOOT.config[k];
-      const type=typeof v==='boolean'?'bool':typeof v==='number'?'number':'text';
+      const type=typeof v==='boolean'?'bool':typeof v==='number'?'number':
+        (k==='ncbi_api_key'||k==='semantic_scholar_key')?'password':'text';
       let p2={id:k, label:k.replace(/_/g,' '), type, help:HELP[k]};
+      if(type==='password') p2.placeholder='Leave blank to keep existing key';
+      if(type==='text'||type==='number'||type==='password') p2.commit='change';
       if(k==='assumption_policy') p2={id:k,label:'When an assumption fails',type:'select',
         choices:[['warn','Warn and run anyway'],['block','Block and offer the fallback'],
                  ['auto_fallback','Switch to the fallback automatically']]};
@@ -1960,8 +2004,12 @@ function paneSettings(w){
       if(k==='error_bar_default') p2={id:k,label:'Default error bars',type:'select',
         choices:[['sd','Standard deviation'],['sem','Standard error'],['ci95','95% CI']]};
       b.appendChild(field(p2, v, async(key,val)=>{
-        BOOT.config[key]=val;
-        await api('/api/config',{method:'POST',body:JSON.stringify({[key]:val})});
+        if(p2.type==='password' && !val) return;
+        if(p2.type==='text' && val==null) val='';
+        if(p2.type==='number' && (val==null || Number.isNaN(val))) return;
+        const res=await api('/api/config',{method:'POST',body:JSON.stringify({[key]:val})});
+        if(res && res.error) return toast(res.error,'err');
+        if(p2.type!=='password') BOOT.config[key]=val;
         refreshChips();
       }));
     });
@@ -2044,7 +2092,7 @@ function paneSettings(w){
   w.appendChild(ps);
   const cur=BOOT.config.ui_scale||110;
   const sf=el('div','field');
-  sf.appendChild(el('label',null,'Scale <span class="unit">'+cur+'%</span>'));
+  sf.appendChild(el('label',null,'Scale <span class="unit">'+esc(cur)+'%</span>'));
   const sl=el('input'); sl.type='range'; sl.min=85; sl.max=160; sl.step=5; sl.value=cur;
   const readout=sf.querySelector('.unit');
   sl.oninput=()=>{ readout.textContent=sl.value+'%'; applyScale(sl.value); };
@@ -2128,7 +2176,7 @@ async function refreshJobs(){
     const d=el('div'); d.style.marginBottom='7px';
     d.innerHTML=`<div style="font-size:11.5px">${esc(j.title)}</div>`+
       `<div class="hint mono">${esc(j.status)}${j.note?' · '+esc(j.note):''}</div>`+
-      `<div class="progress"><div class="fill" style="width:${j.progress}%"></div></div>`;
+      `<div class="progress"><div class="fill" style="width:${Math.max(0, Math.min(100, Number(j.progress)||0))}%"></div></div>`;
     if(j.status==='running'){ const c=el('button','ghost','cancel');
       c.onclick=()=>api('/api/jobs/'+j.id+'/cancel',{method:'POST'}); d.appendChild(c); }
     if(j.error) d.appendChild(el('div','note err',esc(j.error)));
@@ -2166,7 +2214,7 @@ function connectEvents(){
 }
 
 async function refreshChips(){
-  $('#alpha-chip').innerHTML='alpha <b>'+BOOT.config.alpha+'</b>';
+  $('#alpha-chip').innerHTML='alpha <b>'+esc(BOOT.config.alpha)+'</b>';
   const runs=await api('/api/runs');
   const rc=$('#runs-chip');
   rc.innerHTML='<b>'+runs.length+'</b> runs';

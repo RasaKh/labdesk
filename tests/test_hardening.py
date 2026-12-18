@@ -22,19 +22,33 @@ from labdesk.stats_registry import REGISTRY as STAT_REGISTRY
 
 class TempDatabaseCase(unittest.TestCase):
     def setUp(self):
+        from labdesk import config
+        self._orig_db_path = db.DB_PATH
+        self._orig_data_dir = datasets.DATA_DIR
+        self._orig_conf_path = config.CONF_PATH
+        self._orig_config = dict(config.CONFIG)
         self.tmp = tempfile.TemporaryDirectory()
         self.root = Path(self.tmp.name)
         (self.root / "data").mkdir()
         db.close()
         db.DB_PATH = str(self.root / "labdesk.db")
         datasets.DATA_DIR = str(self.root / "data")
+        config.CONF_PATH = str(self.root / "config.json")
+        config.CONFIG.clear()
+        config.CONFIG.update(config.DEFAULT_CONFIG)
         datasets._cache.clear()
         db.init()
 
     def tearDown(self):
+        from labdesk import config
         db.close()
         datasets._cache.clear()
         stats_run._RUNNERS = None
+        db.DB_PATH = self._orig_db_path
+        datasets.DATA_DIR = self._orig_data_dir
+        config.CONF_PATH = self._orig_conf_path
+        config.CONFIG.clear()
+        config.CONFIG.update(self._orig_config)
         self.tmp.cleanup()
 
     def project(self, pid):
@@ -291,7 +305,7 @@ class NumericalCorrectnessTests(unittest.TestCase):
                                   {"dv": ["y"], "factors": ["a", "b"]},
                                   {"interactions": True, "ss_type": 2, "posthoc": "none"})
         sources = {row["source"] for row in r["table"]}
-        self.assertIn('C(Q("a")):C(Q("b"))', sources)
+        self.assertIn("a:b", sources)
         self.assertEqual("Factorial ANOVA (Type 2 SS)", r["test"])
 
     def test_dunnett_is_scipys_dunnett_not_corrected_t_tests(self):
@@ -706,6 +720,165 @@ class ReportingScopeTests(TempDatabaseCase):
         self.assertNotIn("0.2", r["text"])
         self.assertIn("independent-samples t tests", r["text"])
         self.assertNotIn("Mann", r["text"])
+
+
+class SecurityAndHardeningRegressionTests(TempDatabaseCase):
+    def test_factorial_anova_blocks_patsy_column_injection(self):
+        bad_dv = '__cell__") + (_ for _ in ()).throw(RuntimeError("Patsy RCE")) + Q("'
+        bad_f1 = 'a")) + (_ for _ in ()).throw(RuntimeError("Patsy RCE")) + C(Q("'
+        bad_f2 = 'b")) + 1 + C(Q("'
+        rows = []
+        for f1 in ("A0", "A1"):
+            for f2 in ("B0", "B1"):
+                for i in range(5):
+                    y = 5.0 + (2.0 if f1 == "A1" else 0.0) + (1.5 if f2 == "B1" else 0.0) + i * 0.05
+                    rows.append({bad_dv: y, bad_f1: f1, bad_f2: f2})
+        df = pd.DataFrame(rows)
+        # Ensure arbitrary expressions in column names do not execute and post-hoc works.
+        r = basic.anova_factorial(
+            df,
+            {"dv": [bad_dv], "factors": [bad_f1, bad_f2]},
+            {"interactions": True, "ss_type": 2, "posthoc": "holm"},
+        )
+        self.assertEqual("anova", r["kind"])
+        sources = {row["source"] for row in r["table"]}
+        self.assertIn(f"{bad_f1}:{bad_f2}", sources)
+        self.assertIn("comparisons", r)
+        # Also verify __cell__ collision on dv column name itself works safely.
+        df2 = df.rename(columns={bad_dv: "__cell__"})
+        r2 = basic.anova_factorial(
+            df2,
+            {"dv": ["__cell__"], "factors": [bad_f1, bad_f2]},
+            {"posthoc": "holm"},
+        )
+        self.assertIn("comparisons", r2)
+        with self.assertRaises(ValueError):
+            basic.anova_factorial(df, {"dv": [bad_dv], "factors": [bad_f1, bad_f2]}, {"ss_type": 4})
+
+    def test_harvest_retraction_null_guards_and_allowlists(self):
+        from unittest.mock import patch
+        from labdesk import harvest
+
+        self.project("p1")
+        # Crossref updated-by vs update-to
+        crossref_payload = {
+            "message": {
+                "items": [
+                    {
+                        "DOI": "10.1/retracted",
+                        "title": ["Retracted"],
+                        "issued": {"date-parts": [[2022]]},
+                        "updated-by": [{"type": "retraction"}],
+                    },
+                    {
+                        "DOI": "10.1/notice",
+                        "title": ["Retraction Notice"],
+                        "issued": {"date-parts": [[2023]]},
+                        "update-to": [{"type": "retraction"}],
+                    },
+                ]
+            }
+        }
+        with patch.object(harvest, "fetch", return_value=crossref_payload):
+            out = harvest.crossref({"query": "test", "year_from": 2020, "year_to": 2023, "has_references": True})
+        by_doi = {r["doi"]: r for r in out["records"]}
+        self.assertEqual(1, by_doi["10.1/retracted"]["retracted"])
+        self.assertEqual(0, by_doi["10.1/notice"]["retracted"])
+
+        # Retraction check client using updated-by
+        db.insert("record", {"id": "rec1", "project_id": "p1", "doi": "10.1/retracted"})
+        db.insert("record", {"id": "rec2", "project_id": "p1", "doi": "10.1/eoc"})
+        db.insert("record", {"id": "rec3", "project_id": "p1", "doi": "10.1/ok"})
+
+        def fake_fetch(url, *a, **kw):
+            if "retracted" in url:
+                return {"message": {"updated-by": [{"type": "Withdrawal"}]}}
+            if "eoc" in url:
+                return {"message": {"updated-by": [{"type": "expression-of-concern"}]}}
+            return {"message": {"update-to": [{"type": "retraction"}]}}
+
+        with patch.object(harvest, "fetch", side_effect=fake_fetch):
+            res = harvest.retraction({"_project_id": "p1"})
+        self.assertEqual(2, len(res["flagged"]))
+        self.assertEqual(1, db.one("SELECT retracted FROM record WHERE id='rec1'")["retracted"])
+        self.assertEqual(2, db.one("SELECT retracted FROM record WHERE id='rec2'")["retracted"])
+        self.assertEqual(0, db.one("SELECT retracted FROM record WHERE id='rec3'")["retracted"])
+
+        # OpenAlex source: null and null authorships/concepts
+        oa_payload = {
+            "results": [{
+                "id": "https://openalex.org/W1",
+                "title": "OA paper",
+                "primary_location": {"source": None},
+                "authorships": [None, {"author": None}, {"author": {"display_name": "Doe"}}],
+                "concepts": [None, {"display_name": "Neuro"}],
+            }],
+            "meta": {},
+        }
+        with patch.object(harvest, "fetch", return_value=oa_payload):
+            oa = harvest.openalex({"query": "test", "institution": "https://ror.org/02bfwt286"})
+        self.assertEqual("", oa["records"][0]["journal"])
+        self.assertEqual("Doe", oa["records"][0]["authors"])
+
+        # EuropePMC empty fullTextUrl and None pubTypeList
+        epmc_payload = {
+            "resultList": {"result": [{
+                "id": "E1",
+                "title": "EPMC",
+                "pubYear": None,
+                "pubTypeList": None,
+                "fullTextUrlList": {"fullTextUrl": []},
+            }]}
+        }
+        with patch.object(harvest, "fetch", return_value=epmc_payload):
+            epmc = harvest.europepmc({"query": "test"})
+        self.assertEqual("", epmc["records"][0]["oa_url"])
+        self.assertIsNone(epmc["records"][0]["year"])
+
+        # UniProt empty texts and None nested dicts
+        up_payload = {
+            "results": [{
+                "primaryAccession": "P12345",
+                "proteinDescription": None,
+                "comments": [{"texts": []}, None],
+                "genes": [None, {"geneName": None}],
+            }]
+        }
+        with patch.object(harvest, "fetch", return_value=up_payload):
+            up = harvest.uniprot({"query": "SOX2"})
+        self.assertEqual("", up["records"][0]["title"])
+        self.assertEqual("", up["records"][0]["abstract"])
+
+        # Allowlist rejections
+        with self.assertRaises(ValueError):
+            harvest.biorxiv({"server": "evil/../../path"})
+        with self.assertRaises(ValueError):
+            harvest.openfda({"endpoint": "evil/endpoint"})
+
+    def test_plots_run_validation_and_figure_cleanup(self):
+        import matplotlib.pyplot as plt
+        from labdesk import plots_run
+
+        with self.assertRaises(ValueError):
+            plots_run.render("qq", {"kind": "table"}, {"dpi": 50000}, {"values": [1, 2, 3, 4]})
+        with self.assertRaises(ValueError):
+            plots_run.render("qq", {"kind": "table"}, {"format": "exe"}, {"values": [1, 2, 3, 4]})
+
+        before = set(plt.get_fignums())
+        orig = plots_run.RENDERERS["qq"]
+
+        def exploding(result, params, data):
+            plt.figure()
+            raise RuntimeError("render failed")
+
+        plots_run.RENDERERS["qq"] = exploding
+        try:
+            with self.assertRaisesRegex(RuntimeError, "render failed"):
+                plots_run.render("qq", {"kind": "table"}, {}, {"values": [1, 2, 3, 4]})
+            self.assertEqual(before, set(plt.get_fignums()))
+        finally:
+            plots_run.RENDERERS["qq"] = orig
+            plt.close("all")
 
 
 if __name__ == "__main__":

@@ -20,10 +20,12 @@ a review that has to survive peer review:
 import json
 import os
 import re
+import tempfile
+import threading
 import time
 import urllib.parse
 
-from . import db
+from . import APP_NAME, APP_VERSION, db
 from .config import CACHE_DIR, get
 from .schema import P, group_registry, index
 
@@ -247,15 +249,19 @@ GROUPS = group_registry(SOURCES)
 # ─────────────────────────────────────────────────────────────────────────
 
 _last_call = {}
+_throttle_lock = threading.Lock()
 
 
 def _throttle(source_id, rate):
-    now = time.time()
     gap = 1.0 / max(0.1, rate)
-    wait = gap - (now - _last_call.get(source_id, 0))
+    with _throttle_lock:
+        now = time.monotonic()
+        prev = _last_call.get(source_id)
+        nxt = now if prev is None else max(now, prev + gap)
+        _last_call[source_id] = nxt
+        wait = nxt - now
     if wait > 0:
         time.sleep(wait)
-    _last_call[source_id] = time.time()
 
 
 def _cache_path(url):
@@ -271,15 +277,45 @@ def fetch(url, source_id="generic", rate=3, as_json=True, headers=None, cache=Tr
         with open(cp, "r", encoding="utf-8") as fh:
             return json.load(fh) if as_json else fh.read()
     _throttle(source_id, rate)
-    h = {"User-Agent": f"LabDesk/0.1 (mailto:{get('ncbi_email') or 'unknown'})"}
+    h = {"User-Agent": f"{APP_NAME}/{APP_VERSION} (mailto:{get('ncbi_email') or 'unknown'})"}
     h.update(headers or {})
     r = requests.get(url, headers=h, timeout=60)
     r.raise_for_status()
     out = r.json() if as_json else r.text
     if cache:
-        with open(cp, "w", encoding="utf-8") as fh:
-            json.dump(out, fh) if as_json else fh.write(out)
+        os.makedirs(CACHE_DIR, exist_ok=True)
+        tmp_path = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="w", encoding="utf-8", dir=CACHE_DIR, prefix=".cache-", delete=False
+            ) as fh:
+                tmp_path = fh.name
+                json.dump(out, fh) if as_json else fh.write(out)
+            os.replace(tmp_path, cp)
+        except Exception:
+            if tmp_path and os.path.exists(tmp_path):
+                try:
+                    os.remove(tmp_path)
+                except OSError:
+                    pass
+            raise
     return out
+
+
+def _crossref_retraction_status(msg):
+    updates = (msg or {}).get("updated-by") or []
+    if not isinstance(updates, list):
+        return 0
+    kinds = {
+        str(u.get("type") or "").strip().lower()
+        for u in updates
+        if isinstance(u, dict)
+    }
+    if kinds & {"retraction", "withdrawal", "removal"}:
+        return 1
+    if kinds & {"expression_of_concern", "expression-of-concern", "expression of concern"}:
+        return 2
+    return 0
 
 
 # ─────────────────────────────────────────────────────────────────────────
@@ -319,7 +355,7 @@ def pubmed(params, ctl=None):
            f"&sort={'pub_date' if params.get('sort') == 'pub_date' else 'relevance'}"
            f"&term={urllib.parse.quote(q)}")
     if key:
-        url += f"&api_key={key}"
+        url += f"&api_key={urllib.parse.quote(str(key), safe='')}"
     res = fetch(url, "pubmed", rate)
     ids = res.get("esearchresult", {}).get("idlist", [])
     total = int(res.get("esearchresult", {}).get("count", 0))
@@ -334,7 +370,7 @@ def pubmed(params, ctl=None):
         chunk = ids[i:i + 200]
         u = (f"{base}/efetch.fcgi?db=pubmed&retmode=xml&id={','.join(chunk)}")
         if key:
-            u += f"&api_key={key}"
+            u += f"&api_key={urllib.parse.quote(str(key), safe='')}"
         xml = fetch(u, "pubmed", rate, as_json=False)
         out += _parse_pubmed_xml(xml)
     return {"records": out, "total_available": total, "query_used": q}
@@ -391,20 +427,23 @@ def europepmc(params, ctl=None):
         if sort:
             u += f"&sort={urllib.parse.quote(sort)}"
         res = fetch(u, "europepmc", 5)
-        hits = res.get("resultList", {}).get("result", [])
+        hits = (res.get("resultList") or {}).get("result") or []
         if not hits:
             break
         for h in hits:
+            ft_list = (h.get("fullTextUrlList") or {}).get("fullTextUrl") or []
+            oa_url = (ft_list[0].get("url", "") or "") if ft_list and isinstance(ft_list[0], dict) else ""
+            pub_types = (h.get("pubTypeList") or {}).get("pubType") or []
+            pub_year = str(h.get("pubYear") or "")
             out.append(_rec("europepmc", h.get("id", ""),
                             doi=(h.get("doi") or "").lower(),
                             title=h.get("title", ""),
                             abstract=h.get("abstractText", ""),
                             authors=h.get("authorString", ""),
                             journal=h.get("journalTitle", "") or h.get("bookOrReportDetails", ""),
-                            year=int(h["pubYear"]) if h.get("pubYear", "").isdigit() else None,
-                            pub_types="; ".join(h.get("pubTypeList", {}).get("pubType", [])),
-                            oa_url=h.get("fullTextUrlList", {}).get("fullTextUrl", [{}])[0].get("url", "")
-                            if h.get("fullTextUrlList") else "",
+                            year=int(pub_year) if pub_year.isdigit() else None,
+                            pub_types="; ".join(str(pt) for pt in pub_types if pt),
+                            oa_url=oa_url,
                             meta=json.dumps({"citations": h.get("citedByCount"),
                                              "source": h.get("source")})))
         nc = res.get("nextCursorMark")
@@ -426,6 +465,13 @@ def openalex(params, ctl=None):
             filters.append(f"to_publication_date:{params['year_to']}-12-31")
     if params.get("min_citations"):
         filters.append(f"cited_by_count:>{int(params['min_citations'])-1}")
+    inst = str(params.get("institution") or "").strip()
+    if inst:
+        if "ror.org/" in inst.lower() or re.fullmatch(r"0[a-z0-9]{6}[0-9]{2}", inst, re.I):
+            ror_id = inst.rstrip("/").rsplit("/", 1)[-1]
+            filters.append(f"authorships.institutions.ror:{ror_id}")
+        else:
+            filters.append(f"raw_affiliation_strings.search:{inst}")
     if params.get("filter"):
         filters.append(params["filter"])
     limit = int(params.get("limit", 200))
@@ -435,10 +481,11 @@ def openalex(params, ctl=None):
              f"&per-page=100&cursor={urllib.parse.quote(cursor)}")
         if filters:
             u += "&filter=" + urllib.parse.quote(",".join(filters))
-        if get("ncbi_email"):
-            u += f"&mailto={get('ncbi_email')}"
-        res = fetch(u, "openalex", 8 if get("ncbi_email") else 1)
-        hits = res.get("results", [])
+        email = get("ncbi_email")
+        if email:
+            u += f"&mailto={urllib.parse.quote(str(email), safe='')}"
+        res = fetch(u, "openalex", 8 if email else 1)
+        hits = res.get("results", []) or []
         if not hits:
             break
         for h in hits:
@@ -450,20 +497,29 @@ def openalex(params, ctl=None):
                     for i in idxs:
                         pos[i] = word
                 abstract = " ".join(pos[k] for k in sorted(pos))
-            out.append(_rec("openalex", h.get("id", "").rsplit("/", 1)[-1],
+            authors_list = []
+            for a in (h.get("authorships") or [])[:30]:
+                if isinstance(a, dict):
+                    name = ((a.get("author") or {}).get("display_name") or "").strip()
+                    if name:
+                        authors_list.append(name)
+            journal = ((h.get("primary_location") or {}).get("source") or {}).get("display_name", "") or ""
+            concepts = [
+                c.get("display_name")
+                for c in (h.get("concepts") or [])[:8]
+                if isinstance(c, dict) and c.get("display_name")
+            ]
+            out.append(_rec("openalex", (h.get("id") or "").rsplit("/", 1)[-1],
                             doi=(h.get("doi") or "").replace("https://doi.org/", "").lower(),
                             title=h.get("title") or "",
                             abstract=abstract,
-                            authors="; ".join(a["author"]["display_name"]
-                                              for a in h.get("authorships", [])[:30]),
-                            journal=(h.get("primary_location") or {}).get("source", {})
-                            .get("display_name", "") if h.get("primary_location") else "",
+                            authors="; ".join(authors_list),
+                            journal=journal,
                             year=h.get("publication_year"),
-                            pub_types=h.get("type", ""),
+                            pub_types=h.get("type", "") or "",
                             oa_url=(h.get("best_oa_location") or {}).get("pdf_url", "") or "",
                             meta=json.dumps({"citations": h.get("cited_by_count"),
-                                             "concepts": [c["display_name"]
-                                                          for c in h.get("concepts", [])[:8]]})))
+                                             "concepts": concepts})))
         cursor = res.get("meta", {}).get("next_cursor")
         if not cursor:
             break
@@ -478,8 +534,15 @@ def crossref(params, ctl=None):
     limit = int(params.get("limit", 200))
     u = (f"{base}/works?query={urllib.parse.quote(params.get('query') or '')}"
          f"&rows={min(limit, 1000)}")
+    filters = []
     if params.get("year_from"):
-        u += f"&filter=from-pub-date:{params['year_from']}-01-01"
+        filters.append(f"from-pub-date:{int(params['year_from'])}-01-01")
+    if params.get("year_to"):
+        filters.append(f"until-pub-date:{int(params['year_to'])}-12-31")
+    if params.get("has_references"):
+        filters.append("has-references:true")
+    if filters:
+        u += "&filter=" + urllib.parse.quote(",".join(filters), safe="")
     res = fetch(u, "crossref", 5)
     out = []
     for it in res.get("message", {}).get("items", []):
@@ -492,17 +555,19 @@ def crossref(params, ctl=None):
                         title=" ".join(it.get("title") or []),
                         abstract=re.sub("<[^>]+>", "", it.get("abstract", "") or ""),
                         authors="; ".join(f"{a.get('family','')} {a.get('given','')[:1]}"
-                                          for a in it.get("author", [])[:30]),
+                                          for a in (it.get("author") or [])[:30]),
                         journal=" ".join(it.get("container-title") or []),
                         year=yr, pub_types=it.get("type", ""),
-                        retracted=1 if it.get("update-to") else 0,
+                        retracted=_crossref_retraction_status(it),
                         meta=json.dumps({"citations": it.get("is-referenced-by-count")})))
     return {"records": out}
 
 
 def biorxiv(params, ctl=None):
     server = params.get("server", "medrxiv")
-    days = int(params.get("days", 30))
+    if server not in ("biorxiv", "medrxiv"):
+        raise ValueError(f"Unsupported preprint server {server!r}; expected 'biorxiv' or 'medrxiv'.")
+    days = max(1, min(3650, int(params.get("days", 30))))
     u = f"https://api.biorxiv.org/details/{server}/{days}d"
     res = fetch(u, "biorxiv", 2)
     filt = (params.get("query") or "").lower()
@@ -530,7 +595,8 @@ def ctgov(params, ctl=None):
     if params.get("term"):
         q.append(f"query.term={urllib.parse.quote(params['term'])}")
     if params.get("status"):
-        q.append("filter.overallStatus=" + ",".join(params["status"]))
+        statuses = params["status"] if isinstance(params["status"], (list, tuple)) else [params["status"]]
+        q.append("filter.overallStatus=" + urllib.parse.quote(",".join(str(s) for s in statuses), safe=""))
     if params.get("country"):
         q.append(f"query.locn={urllib.parse.quote(params['country'])}")
     fields = ("NCTId|BriefTitle|OverallStatus|Phase|StudyType|EnrollmentCount|"
@@ -559,14 +625,14 @@ def ctgov(params, ctl=None):
                 continue
             if params.get("has_results") and not s.get("hasResults"):
                 continue
+            lead_sponsor = ((p.get("sponsorCollaboratorsModule") or {}).get("leadSponsor") or {}).get("name", "") or ""
+            start_date = ((st.get("startDateStruct") or {}).get("date") or "")
             out.append(_rec("ctgov", idm.get("nctId", ""),
                             title=idm.get("briefTitle", ""),
                             abstract=(p.get("descriptionModule", {}) or {}).get("briefSummary", ""),
-                            authors=(p.get("sponsorCollaboratorsModule", {}) or {})
-                            .get("leadSponsor", {}).get("name", ""),
+                            authors=lead_sponsor,
                             journal="ClinicalTrials.gov",
-                            year=int((st.get("startDateStruct", {}).get("date") or "0000")[:4])
-                            if (st.get("startDateStruct", {}).get("date") or "")[:4].isdigit() else None,
+                            year=int(start_date[:4]) if start_date[:4].isdigit() else None,
                             pub_types=des.get("studyType", ""),
                             meta=json.dumps({
                                 "status": st.get("overallStatus"),
@@ -587,7 +653,10 @@ def ctgov(params, ctl=None):
 def openfda(params, ctl=None):
     base = REGISTRY["openfda"]["base"]
     ep = params.get("endpoint", "drug/event")
-    u = f"{base}/{ep}.json?limit={int(params.get('limit', 100))}"
+    if ep not in {"drug/event", "drug/label", "drug/enforcement", "device/event"}:
+        raise ValueError(f"Unsupported openFDA endpoint {ep!r}.")
+    limit = max(1, min(1000, int(params.get("limit", 100))))
+    u = f"{base}/{ep}.json?limit={limit}"
     if params.get("search"):
         u += f"&search={urllib.parse.quote(params['search'])}"
     if params.get("count"):
@@ -609,14 +678,26 @@ def uniprot(params, ctl=None):
          f"&size={min(int(params.get('limit', 100)), 500)}")
     res = fetch(u, "uniprot", 5)
     out = []
-    for r in res.get("results", []):
+    for r in res.get("results") or []:
+        pdesc = r.get("proteinDescription") or {}
+        rname = pdesc.get("recommendedName") or {}
+        fname = rname.get("fullName") or {}
+        title = fname.get("value", "") or ""
+        comments_out = []
+        for c in (r.get("comments") or [])[:3]:
+            if isinstance(c, dict):
+                texts = c.get("texts") or []
+                if texts and isinstance(texts[0], dict) and texts[0].get("value"):
+                    comments_out.append(texts[0]["value"])
+        genes_out = [
+            (g.get("geneName") or {}).get("value")
+            for g in (r.get("genes") or [])
+            if isinstance(g, dict) and (g.get("geneName") or {}).get("value")
+        ]
         out.append(_rec("uniprot", r.get("primaryAccession", ""),
-                        title=(r.get("proteinDescription", {}).get("recommendedName", {})
-                               .get("fullName", {}) or {}).get("value", ""),
-                        abstract="; ".join(c.get("texts", [{}])[0].get("value", "")
-                                           for c in r.get("comments", [])[:3]),
-                        meta=json.dumps({"genes": [g.get("geneName", {}).get("value")
-                                                   for g in r.get("genes", [])]})))
+                        title=title,
+                        abstract="; ".join(comments_out),
+                        meta=json.dumps({"genes": genes_out})))
     return {"records": out}
 
 
@@ -640,7 +721,9 @@ def unpaywall(params, ctl=None):
             ctl.check()
             ctl.progress(100 * i / max(1, len(dois)), f"{i} of {len(dois)} DOIs")
         try:
-            res = fetch(f"https://api.unpaywall.org/v2/{doi}?email={email}", "unpaywall", 8)
+            q_doi = urllib.parse.quote(str(doi), safe="")
+            q_email = urllib.parse.quote(str(email), safe="")
+            res = fetch(f"https://api.unpaywall.org/v2/{q_doi}?email={q_email}", "unpaywall", 8)
         except Exception:
             continue
         loc = res.get("best_oa_location") or {}
@@ -674,12 +757,11 @@ def retraction(params, ctl=None):
         except Exception:
             continue
         msg = res.get("message", {})
-        updates = msg.get("update-to") or []
-        kinds = {u.get("type", "").lower() for u in updates}
-        if kinds & {"retraction", "withdrawal", "removal"}:
+        status = _crossref_retraction_status(msg)
+        if status == 1:
             db.exec_("UPDATE record SET retracted=1 WHERE id=?", (r["id"],))
             flagged.append({"doi": r["doi"], "type": "retraction"})
-        elif "expression_of_concern" in kinds:
+        elif status == 2:
             db.exec_("UPDATE record SET retracted=2 WHERE id=?", (r["id"],))
             flagged.append({"doi": r["doi"], "type": "expression of concern"})
     return {"records": [], "flagged": flagged, "checked": len(rows),

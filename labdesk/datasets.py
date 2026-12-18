@@ -13,6 +13,7 @@ import io
 import json
 import os
 import re
+import threading
 import time
 from collections import OrderedDict
 
@@ -23,6 +24,7 @@ from . import db
 from .config import DATA_DIR, get
 
 _cache = OrderedDict()
+_cache_lock = threading.RLock()
 _CACHE_MAX = 8
 
 
@@ -81,10 +83,22 @@ def sha256_of_dictionary(dic):
 
 
 def _cache_put(ds_id, df):
-    _cache[ds_id] = df
-    _cache.move_to_end(ds_id)
-    while len(_cache) > _CACHE_MAX:
-        _cache.popitem(last=False)
+    with _cache_lock:
+        _cache[ds_id] = df
+        _cache.move_to_end(ds_id)
+        while len(_cache) > _CACHE_MAX:
+            _cache.popitem(last=False)
+
+
+def cache_pop(ds_id):
+    with _cache_lock:
+        return _cache.pop(ds_id, None)
+
+
+def cache_evict(ds_ids):
+    with _cache_lock:
+        for ds_id in ds_ids or ():
+            _cache.pop(ds_id, None)
 
 
 # ─────────────────────────────────────────────────────────────────────────
@@ -167,10 +181,11 @@ def import_file(path, name=None, notes="", project_id=None, source=None):
 
 
 def load(ds_id):
-    if ds_id in _cache:
-        df = _cache[ds_id]
-        _cache.move_to_end(ds_id)
-        return df
+    with _cache_lock:
+        if ds_id in _cache:
+            df = _cache[ds_id]
+            _cache.move_to_end(ds_id)
+            return df
     row = db.one("SELECT * FROM dataset WHERE id=?", (ds_id,))
     if not row:
         raise KeyError(f"No dataset {ds_id}. It may have been removed.")

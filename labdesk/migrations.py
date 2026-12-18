@@ -247,6 +247,34 @@ CREATE TABLE IF NOT EXISTS study_report (
   PRIMARY KEY(project_id,study_id,report_id)
 );
 """),
+    (6, "retrieval_hit set null on record delete and export_bundle registry", r"""
+CREATE TABLE retrieval_hit_new (
+  id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL,
+  search_execution_id TEXT NOT NULL REFERENCES search_execution(id) ON DELETE CASCADE,
+  source TEXT NOT NULL,
+  source_uid TEXT,
+  record_id TEXT REFERENCES record(id) ON DELETE SET NULL,
+  metadata TEXT NOT NULL,
+  created_at REAL NOT NULL
+);
+INSERT INTO retrieval_hit_new(id, project_id, search_execution_id, source, source_uid, record_id, metadata, created_at)
+  SELECT id, project_id, search_execution_id, source, source_uid, record_id, metadata, created_at FROM retrieval_hit;
+DROP TABLE retrieval_hit;
+ALTER TABLE retrieval_hit_new RENAME TO retrieval_hit;
+CREATE INDEX IF NOT EXISTS idx_retrieval_hit_search
+  ON retrieval_hit(project_id, search_execution_id);
+
+CREATE TABLE IF NOT EXISTS export_bundle (
+  id TEXT PRIMARY KEY,
+  project_id TEXT,
+  path TEXT NOT NULL UNIQUE,
+  kind TEXT NOT NULL,
+  created_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_export_bundle_project
+  ON export_bundle(project_id, created_at DESC);
+"""),
 )
 
 

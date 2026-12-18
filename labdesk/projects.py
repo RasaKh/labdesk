@@ -159,7 +159,8 @@ def _has_dictionary(pid):
             d = json.loads(r["dictionary"] or "{}")
         except Exception:
             continue
-        if any((v.get("role") or v.get("notes")) for v in d.values()):
+        if any(isinstance(v, dict) and (v.get("reviewed") or v.get("role") or v.get("notes"))
+               for v in d.values()):
             touched += 1
     return touched > 0, (f"{touched} of {len(rows)} dictionaries annotated."
                          if touched else "Types inferred but not reviewed.")
@@ -315,18 +316,38 @@ def delete(pid, purge=True):
     if purge:
         figs = db.query("SELECT path FROM figure WHERE project_id IS ?", (pid,))
         dsets = db.query("SELECT id,path FROM dataset WHERE project_id IS ?", (pid,))
+        arts = db.query("SELECT path FROM artifact WHERE project_id IS ?", (pid,))
+        bundles = db.query("SELECT path FROM export_bundle WHERE project_id IS ?", (pid,))
         with db.transaction():
             db.exec_("DELETE FROM figure WHERE project_id IS ?", (pid,))
             db.exec_("DELETE FROM analysis_run WHERE project_id IS ?", (pid,))
+            db.exec_("DELETE FROM export_bundle WHERE project_id IS ?", (pid,))
+            db.exec_("DELETE FROM search_execution WHERE project_id IS ?", (pid,))
+            db.exec_("DELETE FROM study WHERE project_id IS ?", (pid,))
+            db.exec_("DELETE FROM evidence_report WHERE project_id IS ?", (pid,))
+            db.exec_("DELETE FROM analysis_draft WHERE project_id IS ?", (pid,))
+            db.exec_("DELETE FROM hypothesis_family WHERE project_id IS ?", (pid,))
+            db.exec_("DELETE FROM report_snapshot WHERE project_id IS ?", (pid,))
+            db.exec_("DELETE FROM preflight_snapshot WHERE project_id IS ?", (pid,))
+            db.exec_("DELETE FROM idempotency_key WHERE project_id IS ?", (pid,))
+            db.exec_("DELETE FROM job_event WHERE project_id IS ?", (pid,))
+            db.exec_("DELETE FROM harvest_query WHERE project_id IS ?", (pid,))
+            db.exec_("UPDATE analysis_attempt SET retry_of=NULL WHERE project_id IS ?", (pid,))
+            db.exec_("DELETE FROM analysis_attempt WHERE project_id IS ?", (pid,))
+            db.exec_("UPDATE dataset_version SET parent_id=NULL WHERE project_id IS ?", (pid,))
+            db.exec_("UPDATE dictionary_revision SET parent_id=NULL WHERE project_id IS ?", (pid,))
             db.exec_("DELETE FROM dataset WHERE project_id IS ?", (pid,))
+            db.exec_("DELETE FROM artifact WHERE project_id IS ?", (pid,))
+            db.exec_("UPDATE screening_event SET predecessor_event_id=NULL WHERE project_id IS ?", (pid,))
             db.exec_("DELETE FROM project WHERE id=?", (pid,))
-        for row in figs + dsets:
-            path = row.get("path")
-            if path and os.path.exists(path):
+        for path in {row.get("path") for row in (figs + dsets + arts + bundles) if row.get("path")}:
+            if os.path.exists(path):
                 try:
                     os.remove(path)
                 except OSError:
                     pass
+        from . import datasets
+        datasets.cache_evict([d["id"] for d in dsets if d.get("id")])
     else:
         with db.transaction():
             for t in ("figure", "analysis_run", "dataset"):

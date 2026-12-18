@@ -288,15 +288,29 @@ def transform(project_id: str, dataset_id: str, parent_id: str,
         column, op, value = operation.get("column"), operation.get("operator"), operation.get("value")
         if column not in out.columns:
             raise ValueError("Filter column is not present.")
-        operators = {
-            "eq": out[column] == value, "ne": out[column] != value,
-            "lt": out[column] < value, "le": out[column] <= value,
-            "gt": out[column] > value, "ge": out[column] >= value,
-            "is_missing": out[column].isna(), "not_missing": out[column].notna(),
-        }
-        if op not in operators:
-            raise ValueError("Unsupported filter operator.")
-        out = out.loc[operators[op]].copy()
+        series = out[column]
+        try:
+            if op == "eq":
+                mask = series == value
+            elif op == "ne":
+                mask = series != value
+            elif op == "lt":
+                mask = series < value
+            elif op == "le":
+                mask = series <= value
+            elif op == "gt":
+                mask = series > value
+            elif op == "ge":
+                mask = series >= value
+            elif op == "is_missing":
+                mask = series.isna()
+            elif op == "not_missing":
+                mask = series.notna()
+            else:
+                raise ValueError("Unsupported filter operator.")
+        except TypeError as exc:
+            raise ValueError(f"Filter operator {op!r} is incompatible with column {column!r}: {exc}") from exc
+        out = out.loc[mask].copy()
     else:
         raise ValueError("Unsupported version operation.")
     vid = db.new_id("dv_")

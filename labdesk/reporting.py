@@ -40,15 +40,22 @@ def sentence(result, style=None):
     p = result.get("p")
 
     if k == "comparison":
-        lv = result.get("levels", ["group 1", "group 2"])
-        if result.get("mean"):
-            a = (f"{lv[0]} (mean {fmt_n(result['mean'][0])}"
-                 + (f", SD {fmt_n(result['sd'][0])}" if result.get("sd") else "") + ")")
-            b = (f"{lv[1]} (mean {fmt_n(result['mean'][1])}"
-                 + (f", SD {fmt_n(result['sd'][1])}" if result.get("sd") else "") + ")")
+        lv = list(result.get("levels") or [])
+        while len(lv) < 2:
+            lv.append(f"group {len(lv) + 1}")
+        mean = result.get("mean") or []
+        sd = result.get("sd") or []
+        median = result.get("median") or []
+        if len(mean) >= 2:
+            a = (f"{lv[0]} (mean {fmt_n(mean[0])}"
+                 + (f", SD {fmt_n(sd[0])}" if len(sd) >= 2 else "") + ")")
+            b = (f"{lv[1]} (mean {fmt_n(mean[1])}"
+                 + (f", SD {fmt_n(sd[1])}" if len(sd) >= 2 else "") + ")")
+        elif len(median) >= 2:
+            a = f"{lv[0]} (median {fmt_n(median[0])})"
+            b = f"{lv[1]} (median {fmt_n(median[1])})"
         else:
-            a = f"{lv[0]} (median {fmt_n((result.get('median') or [0])[0])})"
-            b = f"{lv[1]} (median {fmt_n((result.get('median') or [0, 0])[1])})"
+            a, b = str(lv[0]), str(lv[1])
         core = ""
         if result.get("statistic") is not None:
             if "t-test" in str(result.get("test", "")):
@@ -66,10 +73,11 @@ def sentence(result, style=None):
         elif eff.get("rank_biserial") is not None:
             es = f", rank-biserial r = {fmt_n(eff['rank_biserial'], 2)}"
         ci = ""
-        if result.get("diff_ci"):
+        diff_ci = result.get("diff_ci")
+        if isinstance(diff_ci, (list, tuple)) and len(diff_ci) >= 2:
             ci = (f" (difference {fmt_n(result.get('mean_diff'))}, "
-                  f"{int(get('ci_level', .95)*100)}% CI {fmt_n(result['diff_ci'][0])} to "
-                  f"{fmt_n(result['diff_ci'][1])})")
+                  f"{int(get('ci_level', .95)*100)}% CI {fmt_n(diff_ci[0])} to "
+                  f"{fmt_n(diff_ci[1])})")
         return (f"{a} differed from {b}{ci}; {core}{_p_text(p, style)}{es}.")
 
     if k == "anova":
@@ -486,8 +494,10 @@ def checklist(kind):
 
 def bundle(dataset_id=None, include_data=True, project_id=None):
     from . import datasets
+    os.makedirs(EXPORT_DIR, exist_ok=True)
     ts = time.strftime("%Y%m%d_%H%M%S")
-    path = os.path.join(EXPORT_DIR, f"labdesk_bundle_{ts}.zip")
+    bundle_id = f"bundle_{ts}_{db.new_id()[:6]}"
+    path = os.path.join(EXPORT_DIR, f"labdesk_{bundle_id}.zip")
     m = datasets.meta(dataset_id) if dataset_id else None
     if m and project_id is None:
         project_id = m.get("project_id")
@@ -553,14 +563,18 @@ def bundle(dataset_id=None, include_data=True, project_id=None):
 
         if include_data and m and os.path.exists(m["path"]):
             try:
-                datasets.load(dataset_id).to_csv(
-                    os.path.join(EXPORT_DIR, "_tmp_data.csv"), index=False)
-                z.write(os.path.join(EXPORT_DIR, "_tmp_data.csv"), "data.csv")
-                os.remove(os.path.join(EXPORT_DIR, "_tmp_data.csv"))
+                z.writestr("data.csv", datasets.load(dataset_id).to_csv(index=False))
             except Exception:
                 pass
 
-    return {"path": path, "n_runs": len(runs),
+    db.insert("export_bundle", {
+        "id": bundle_id,
+        "project_id": project_id,
+        "path": os.path.realpath(path),
+        "kind": "reproducibility_bundle",
+        "created_at": time.time(),
+    })
+    return {"id": bundle_id, "project_id": project_id, "path": path, "n_runs": len(runs),
             "size_kb": round(os.path.getsize(path) / 1024, 1)}
 
 

@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import shutil
 import sqlite3
 import tempfile
@@ -18,6 +19,8 @@ from .config import BACKUP_DIR, DB_PATH, get
 
 
 _lock = threading.Lock()
+_SAFE_ARTIFACT_ID = re.compile(r"^[A-Za-z0-9_-]+$")
+_SAFE_SUFFIX = re.compile(r"^(\.[A-Za-z0-9]{1,16})?$")
 
 
 def _hash(path):
@@ -107,6 +110,13 @@ def verify(path: str) -> dict:
                 digest = hashlib.sha256(data).hexdigest()
                 if digest != item["sha256"]:
                     errors.append(f"Hash mismatch: {item['path']}")
+            for item in manifest.get("artifacts", []):
+                art_id = str(item.get("id") or "")
+                suffix = Path(str(item.get("path") or "")).suffix
+                if not _SAFE_ARTIFACT_ID.match(art_id):
+                    errors.append(f"Unsafe artifact id: {art_id!r}")
+                if not _SAFE_SUFFIX.match(suffix):
+                    errors.append(f"Unsafe artifact suffix: {suffix!r}")
             with tempfile.TemporaryDirectory() as td:
                 dbfile = Path(td) / "snapshot.db"
                 dbfile.write_bytes(archive.read(manifest["database"]["path"]))
@@ -138,10 +148,16 @@ def restore(path: str, destination: str) -> dict:
         database_path.write_bytes(archive.read(manifest["database"]["path"]))
         artifact_root = target / "artifacts"
         artifact_root.mkdir()
+        artifact_root_resolved = artifact_root.resolve()
         restored = []
         for item in manifest.get("artifacts", []):
-            suffix = Path(item["path"]).suffix
-            output = artifact_root / f"{item['id']}{suffix}"
+            art_id = str(item.get("id") or "")
+            suffix = Path(str(item.get("path") or "")).suffix
+            if not _SAFE_ARTIFACT_ID.match(art_id) or not _SAFE_SUFFIX.match(suffix):
+                raise ValueError(f"Unsafe artifact reference in backup manifest: {art_id!r}")
+            output = (artifact_root_resolved / f"{art_id}{suffix}").resolve()
+            if not output.is_relative_to(artifact_root_resolved) or output == artifact_root_resolved:
+                raise ValueError(f"Unsafe restore target path for artifact: {art_id!r}")
             output.write_bytes(archive.read(item["path"]))
             if _hash(output) != item["sha256"]:
                 raise RuntimeError(f"Restored artifact hash mismatch: {item['id']}")

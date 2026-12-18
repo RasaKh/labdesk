@@ -155,6 +155,7 @@ def submit(project_id: str, body: dict, idempotency_key: str | None = None) -> d
         raise Conflict("Preflight contents failed integrity validation.")
 
     attempt_id = db.new_id("att_")
+    job_id = db.new_id()[:12]
     now = time.time()
     settings = resolved["execution"]
     entry = stats_registry.get(spec["test"]) or {}
@@ -167,7 +168,8 @@ def submit(project_id: str, body: dict, idempotency_key: str | None = None) -> d
             "resolved_spec": revisions.canonical_json(resolved),
             "request_sha": digest, "settings": revisions.canonical_json(settings),
             "method_id": spec["test"], "method_version": "1",
-            "registry_version": "1", "status": "queued", "created_at": now,
+            "registry_version": "1", "status": "queued", "job_id": job_id,
+            "created_at": now,
         })
         db.exec_("UPDATE preflight_snapshot SET consumed_at=? WHERE token=?",
                  (now, token))
@@ -178,16 +180,14 @@ def submit(project_id: str, body: dict, idempotency_key: str | None = None) -> d
                 (project_id, "analysis_attempt", idempotency_key, digest, attempt_id, now),
             )
     try:
-        job = JOBS.submit(
+        JOBS.submit(
             "analysis", entry.get("label", spec["test"]),
             _execute(attempt_id, spec, settings), spec=resolved,
             project_id=project_id, attempt_id=attempt_id,
             on_finish=_finish(attempt_id),
             meta={"project_id": project_id, "attempt_id": attempt_id},
+            job_id=job_id,
         )
-        # The worker may start immediately. Attach the job without regressing
-        # an already-running or terminal attempt back to queued.
-        db.exec_("UPDATE analysis_attempt SET job_id=? WHERE id=?", (job.id, attempt_id))
     except Exception as exc:
         _set(attempt_id, "failed", error=f"Could not queue: {exc}", ended_at=time.time())
         raise

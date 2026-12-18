@@ -14,18 +14,10 @@ SHELL = r"""<!doctype html>
 <title>LabDesk | Rasa Khosrofar, M.D.</title>
 <meta name="description" content="LabDesk: a research workbench for literature searches, study screening, bias assessment and statistical analysis, with decisions and outputs kept together. Working demo.">
 <meta name="author" content="Rasa Khosrofar">
-<link rel="canonical" href="https://labdesk.khosrofar.me/">
 <meta property="og:type" content="website">
 <meta property="og:title" content="LabDesk">
 <meta property="og:description" content="LabDesk: a research workbench for literature searches, study screening, bias assessment and statistical analysis, with decisions and outputs kept together. Working demo.">
-<meta property="og:url" content="https://labdesk.khosrofar.me/">
 <meta property="og:site_name" content="Rasa Khosrofar, M.D.">
-<meta property="og:image" content="https://khosrofar.me/og/labdesk.jpg">
-<meta property="og:image:width" content="1200">
-<meta property="og:image:height" content="630">
-<meta property="og:image:alt" content="LabDesk research workbench">
-<meta name="twitter:card" content="summary_large_image">
-<meta name="twitter:image" content="https://khosrofar.me/og/labdesk.jpg">
 <link rel="stylesheet" href="/static/app.css">
 </head><body>
 <div id="app">

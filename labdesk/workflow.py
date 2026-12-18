@@ -60,7 +60,7 @@ def create_family(project_id: str, name: str, alpha: float, correction: str,
         raise ValueError("Family name is required.")
     if not 0 < float(alpha) < 1:
         raise ValueError("Family alpha must be between 0 and 1.")
-    allowed = {"holm", "bonferroni", "hochberg", "bh", "by", "none"}
+    allowed = {"holm", "bonferroni", "hochberg", "sidak", "bh", "by", "fdr_bh", "fdr_by", "storey", "none"}
     if correction not in allowed:
         raise ValueError("Unsupported multiplicity correction.")
     if not isinstance(members, list) or not members:

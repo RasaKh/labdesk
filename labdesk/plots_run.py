@@ -12,6 +12,7 @@ stack above narrow ones and nothing ever overlaps.
 import io
 import math
 import os
+import threading
 import time
 
 import matplotlib
@@ -25,6 +26,8 @@ from .plots_registry import JOURNAL_PRESETS, REGISTRY
 from .stats_run import fmt_p, stars
 
 MM = 1 / 25.4
+_PLOT_LOCK = threading.RLock()
+_ALLOWED_FORMATS = {"png", "pdf", "svg", "tiff", "eps"}
 
 PALETTE_DEFS = {
     "okabe_ito": ["#0072B2", "#E69F00", "#009E73", "#CC79A7", "#56B4E9",
@@ -51,7 +54,12 @@ def _preset(name):
 
 def _figure(params, aspect=0.75, panels=1):
     cfg = _preset(params.get("preset", "single_89"))
-    dpi = int(params.get("dpi") or cfg["dpi"])
+    raw_dpi = params.get("dpi")
+    try:
+        dpi = int(raw_dpi) if raw_dpi not in (None, "") else int(cfg["dpi"])
+    except (TypeError, ValueError):
+        dpi = int(cfg["dpi"])
+    dpi = max(72, min(dpi, 1200))
     w = cfg["width_mm"] * MM
     h = w * aspect
     theme = THEMES.get(params.get("theme", "publication"), THEMES["publication"])
@@ -97,12 +105,18 @@ def _colours(params, n):
 
 
 def _save(fig, params, name):
-    fmt = params.get("format", "png")
-    fname = f"{name}_{int(time.time()*1000)}.{fmt}"
+    fmt = str(params.get("format") or "png").lower()
+    if fmt not in _ALLOWED_FORMATS:
+        plt.close(fig)
+        raise ValueError(f"Unsupported figure format {fmt!r}.")
+    os.makedirs(FIG_DIR, exist_ok=True)
+    fname = f"{name}_{int(time.time()*1000)}_{db.new_id()[:6]}.{fmt}"
     path = os.path.join(FIG_DIR, fname)
-    fig.savefig(path, format=fmt, bbox_inches="tight",
-                facecolor=fig.get_facecolor(), transparent=False)
-    plt.close(fig)
+    try:
+        fig.savefig(path, format=fmt, bbox_inches="tight",
+                    facecolor=fig.get_facecolor(), transparent=False)
+    finally:
+        plt.close(fig)
     return path
 
 
@@ -1088,10 +1102,24 @@ def render(plot_id, result, params, data=None):
             f"Add to labdesk/plots_run.py: def {plot_id}(result, params, data) -> path")
     merged = {p["id"]: p.get("default") for p in entry["params"]}
     from .plots_registry import COMMON
+    from .schema import validate_spec
     for p in COMMON:
         merged.setdefault(p["id"], p.get("default"))
     merged.update({k: v for k, v in (params or {}).items() if v is not None})
-    path = fn(result, merged, data)
+    errors, clean_params = validate_spec(
+        {"roles": [], "params": list(entry["params"]) + list(COMMON)},
+        {"roles": {}, "params": merged},
+    )
+    if errors:
+        raise ValueError("; ".join(errors))
+    merged.update(clean_params)
+    with _PLOT_LOCK:
+        before = set(plt.get_fignums())
+        try:
+            path = fn(result, merged, data)
+        finally:
+            for num in set(plt.get_fignums()) - before:
+                plt.close(num)
     db.insert("figure", {"project_id": result.get("project_id"),
                          "run_id": result.get("run_id"), "plot_id": plot_id,
                          "spec": merged, "path": path, "created_at": time.time()})

@@ -8,16 +8,16 @@ registry entry plus values for that entry's declared fields.
 
 import json
 import os
+import re
 import shutil
 import time
-from urllib.parse import urlparse
+from urllib.parse import quote, urlparse
 
 from flask import Flask, Response, jsonify, request, send_file
 from werkzeug.utils import secure_filename
 
-from . import (APP_NAME, APP_TAGLINE, APP_VERSION, analysis_guide, config, datasets, db, harvest,
-               jobs, library, plots_registry, plots_run, projects, reporting,
-               screening, stats_registry, stats_run)
+from . import (APP_NAME, APP_TAGLINE, APP_VERSION, analysis_guide, config, db, harvest,
+               jobs, library, plots_registry, projects, screening, stats_registry)
 from .jobs import BUS, JOBS, sse
 
 _PROXY_HEADERS = ("X-Forwarded-For", "X-Real-IP", "Forwarded", "CF-Connecting-IP")
@@ -34,23 +34,52 @@ def create_app():
     @app.before_request
     def same_origin_mutations():
         if request.method in ("POST", "PUT", "PATCH", "DELETE"):
+            sec_site = request.headers.get("Sec-Fetch-Site", "")
+            if sec_site and sec_site not in ("same-origin", "none"):
+                return jsonify({"error": "Cross-origin mutation rejected."}), 403
             origin = request.headers.get("Origin")
             if origin:
                 parsed = urlparse(origin)
                 if parsed.netloc != request.host:
                     return jsonify({"error": "Cross-origin mutation rejected."}), 403
+            elif request.headers.get("Referer"):
+                parsed = urlparse(request.headers["Referer"])
+                if parsed.netloc != request.host:
+                    return jsonify({"error": "Cross-origin mutation rejected."}), 403
 
     @app.after_request
     def security_headers(response):
+        response.headers.setdefault(
+            "Strict-Transport-Security", "max-age=31536000; includeSubDomains"
+        )
         response.headers.setdefault("X-Content-Type-Options", "nosniff")
         response.headers.setdefault("Referrer-Policy", "no-referrer")
         response.headers.setdefault("X-Frame-Options", "DENY")
+        response.headers.setdefault(
+            "Permissions-Policy", "camera=(), microphone=(), geolocation=()"
+        )
+        response.headers.setdefault("Cross-Origin-Opener-Policy", "same-origin")
+        response.headers.setdefault("Cross-Origin-Embedder-Policy", "credentialless")
+        response.headers.setdefault("Cross-Origin-Resource-Policy", "same-site")
         response.headers.setdefault(
             "Content-Security-Policy",
             "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; "
             "script-src 'self'; connect-src 'self'",
         )
         return response
+
+    @app.teardown_appcontext
+    def close_db(_exc=None):
+        db.close()
+
+    def _body():
+        raw = request.get_data(cache=True)
+        if not raw or not raw.strip():
+            return {}
+        parsed = request.get_json(silent=True)
+        if not isinstance(parsed, dict):
+            raise ValueError("Request body must be a JSON object.")
+        return parsed
 
     def active_project():
         """The project everything is scoped to. Stored in config so it
@@ -99,6 +128,7 @@ def create_app():
         return out
 
     def _dataset_in_scope(ds_id, body=None):
+        from . import datasets
         m = datasets.meta(ds_id)
         return m if m and m.get("project_id") == scope(body) else None
 
@@ -123,6 +153,7 @@ def create_app():
     @app.get("/api/bootstrap")
     def bootstrap():
         """Everything the client needs to build itself."""
+        from . import datasets, reporting
         return jsonify({
             "app": {"name": APP_NAME, "version": APP_VERSION, "tagline": APP_TAGLINE},
             "config": _public_config(),
@@ -157,17 +188,19 @@ def create_app():
     @app.post("/api/config")
     def set_config():
         try:
-            return jsonify(config.public(config.update(request.json or {})))
+            return jsonify(config.public(config.update(_body())))
         except ValueError as exc:
             return jsonify({"error": str(exc)}), 400
 
     # ── datasets ─────────────────────────────────────────────────────────
     @app.get("/api/datasets")
     def list_ds():
+        from . import datasets
         return jsonify(datasets.list_datasets(scope()))
 
     @app.post("/api/datasets/upload")
     def upload_ds():
+        from . import datasets
         f = request.files.get("file")
         if not f:
             return jsonify({"error": "No file received."}), 400
@@ -176,7 +209,7 @@ def create_app():
         tmp = os.path.join(config.TMP_DIR, f"{db.new_id('up_')}_{safe}")
         f.save(tmp)
         try:
-            project_id = request.form.get("project") or active_project()
+            project_id = request.form.get("project") or request.args.get("project") or active_project()
             ds_id = datasets.import_file(tmp, name=original, source=original,
                                          project_id=project_id)
         except Exception as exc:
@@ -192,17 +225,23 @@ def create_app():
     def path_ds():
         if not _loopback_request():
             return jsonify({"error": "Server-side path import is available only from localhost; upload the file instead."}), 403
-        p = (request.json or {}).get("path", "")
-        if not os.path.exists(p):
+        from . import datasets
+        try:
+            body = _body()
+        except ValueError as exc:
+            return jsonify({"error": str(exc)}), 400
+        p = body.get("path", "")
+        if not isinstance(p, str) or not os.path.exists(p):
             return jsonify({"error": f"No file at {p}"}), 400
         try:
             return jsonify(datasets.meta(
-                datasets.import_file(p, project_id=active_project())))
+                datasets.import_file(p, project_id=scope(body))))
         except Exception as exc:
             return jsonify({"error": f"{type(exc).__name__}: {exc}"}), 400
 
     @app.get("/api/datasets/<ds_id>")
     def get_ds(ds_id):
+        from . import datasets
         m = _dataset_in_scope(ds_id)
         if not m:
             return jsonify({"error": "Not found"}), 404
@@ -214,19 +253,28 @@ def create_app():
     def set_dict(ds_id):
         if not _dataset_in_scope(ds_id):
             return jsonify({"error": "Not found"}), 404
-        return jsonify(datasets.set_dictionary(ds_id, request.json or {}))
+        from . import datasets
+        try:
+            return jsonify(datasets.set_dictionary(ds_id, _body()))
+        except ValueError as exc:
+            return jsonify({"error": str(exc)}), 400
 
     @app.get("/api/datasets/<ds_id>/missing")
     def ds_missing(ds_id):
         if not _dataset_in_scope(ds_id):
             return jsonify({"error": "Not found"}), 404
+        from . import datasets
         return jsonify(datasets.missingness(ds_id))
 
     @app.post("/api/datasets/<ds_id>/deident")
     def ds_deident(ds_id):
         if not _dataset_in_scope(ds_id):
             return jsonify({"error": "Not found"}), 404
-        qi = (request.json or {}).get("quasi_identifiers") or []
+        from . import datasets
+        try:
+            qi = _body().get("quasi_identifiers") or []
+        except ValueError as exc:
+            return jsonify({"error": str(exc)}), 400
         return jsonify(datasets.deident_check(ds_id, qi))
 
     @app.delete("/api/datasets/<ds_id>")
@@ -234,6 +282,7 @@ def create_app():
         """Remove a dataset. Its runs are kept unless asked for, because the
         ledger is evidence: deleting the data should not silently erase the
         record that the analyses happened."""
+        from . import datasets
         also_runs = request.args.get("runs") == "1"
         m = _dataset_in_scope(ds_id)
         if not m:
@@ -244,7 +293,7 @@ def create_app():
                 os.remove(m["path"])
             except OSError:
                 pass
-        datasets._cache.pop(ds_id, None)
+        datasets.cache_pop(ds_id)
         db.exec_("DELETE FROM dataset_op WHERE dataset_id=?", (ds_id,))
         db.exec_("DELETE FROM dataset WHERE id=?", (ds_id,))
         if also_runs and m:
@@ -262,7 +311,10 @@ def create_app():
         registry entries can be structurally populated from the active
         dataset, optionally constrained by researcher-selected anchor columns.
         """
-        body = request.json or {}
+        try:
+            body = _body()
+        except ValueError as exc:
+            return jsonify({"error": str(exc)}), 400
         ds_id = body.get("dataset")
         m = _dataset_in_scope(ds_id, body) if ds_id else None
         if not m:
@@ -275,28 +327,34 @@ def create_app():
                 secondary=body.get("secondary") or None,
                 limit=body.get("limit", 12),
             ))
-        except ValueError as exc:
+        except (TypeError, ValueError) as exc:
             return jsonify({"error": str(exc)}), 400
 
     @app.post("/api/preflight")
     def api_preflight():
+        from . import stats_run
         try:
-            spec = request.json or {}
-            spec.setdefault("project", active_project())
+            spec = _body()
+            spec.setdefault("project", scope(spec))
             return jsonify(stats_run.preflight(spec))
         except Exception as exc:
             return jsonify({"ok": False, "errors": [f"{type(exc).__name__}: {exc}"]}), 400
 
     @app.post("/api/run")
     def api_run():
-        spec = request.json or {}
-        spec.setdefault("project", active_project())
+        from . import stats_run
+        try:
+            spec = _body()
+        except ValueError as exc:
+            return jsonify({"ok": False, "errors": [str(exc)]}), 400
+        spec.setdefault("project", scope(spec))
         heavy = spec.get("test") in ("permutation_two", "bootstrap_diff", "power_sim",
                                      "classifier_eval", "network_meta")
         if heavy or spec.get("as_job"):
             entry = stats_registry.get(spec.get("test")) or {}
             job = JOBS.submit("analysis", entry.get("label", spec.get("test", "Analysis")),
-                              lambda ctl: stats_run.run(spec, ctl), spec)
+                              lambda ctl: stats_run.run(spec, ctl), spec,
+                              project_id=spec["project"])
             return jsonify({"job": job.id, "queued": True})
         try:
             return jsonify(stats_run.run(spec))
@@ -346,19 +404,22 @@ def create_app():
     def clear_runs():
         """Scope: all | dataset | failed | blocked | before. Clearing the whole
         ledger resets the multiplicity audit, so the response says so."""
-        b = request.json or {}
-        clear_scope = b.get("scope", "all")
-        project_id = scope(b)
-        where, args = "project_id IS ?", [project_id]
-        if clear_scope == "dataset" and b.get("dataset"):
-            m = _dataset_in_scope(b["dataset"], b)
-            where, args = "project_id IS ? AND dataset_id=?", [project_id, b["dataset"] if m else ""]
-        elif clear_scope == "failed":
-            where += " AND status='failed'"
-        elif clear_scope == "blocked":
-            where += " AND status='blocked'"
-        elif clear_scope == "before" and b.get("before"):
-            where += " AND created_at < ?"; args.append(float(b["before"]))
+        try:
+            b = _body()
+            clear_scope = b.get("scope", "all")
+            project_id = scope(b)
+            where, args = "project_id IS ?", [project_id]
+            if clear_scope == "dataset" and b.get("dataset"):
+                m = _dataset_in_scope(b["dataset"], b)
+                where, args = "project_id IS ? AND dataset_id=?", [project_id, b["dataset"] if m else ""]
+            elif clear_scope == "failed":
+                where += " AND status='failed'"
+            elif clear_scope == "blocked":
+                where += " AND status='blocked'"
+            elif clear_scope == "before" and b.get("before"):
+                where += " AND created_at < ?"; args.append(float(b["before"]))
+        except (TypeError, ValueError) as exc:
+            return jsonify({"error": str(exc)}), 400
         ids = [r["id"] for r in db.query(f"SELECT id FROM analysis_run WHERE {where}",
                                          tuple(args))]
         for f in db.query("SELECT * FROM figure WHERE project_id IS ?", (args[0],)):
@@ -382,7 +443,11 @@ def create_app():
     # ── plots ────────────────────────────────────────────────────────────
     @app.post("/api/plot")
     def api_plot():
-        body = request.json or {}
+        from . import plots_run
+        try:
+            body = _body()
+        except ValueError as exc:
+            return jsonify({"error": str(exc)}), 400
         run_id = body.get("run_id")
         result = body.get("result")
         if run_id:
@@ -398,8 +463,11 @@ def create_app():
             spec = json.loads(r["spec"] or "{}")
         else:
             spec = body.get("spec") or {}
-        if result is not None:
-            result.setdefault("project_id", scope(body))
+        if result is None:
+            result = {}
+        elif not isinstance(result, dict):
+            return jsonify({"error": "result must be a JSON object."}), 400
+        result.setdefault("project_id", scope(body))
         data = _raw_for_plot(spec, result, body.get("plot"), body)
         try:
             path = plots_run.render(body.get("plot"), result, body.get("params") or {}, data)
@@ -407,11 +475,20 @@ def create_app():
             return jsonify({"error": str(exc), "not_implemented": True}), 501
         except Exception as exc:
             return jsonify({"error": f"{type(exc).__name__}: {exc}"}), 400
-        return jsonify({"path": path, "url": f"/api/figure?path={path}",
-                        "name": os.path.basename(path)})
+        pid = result.get("project_id")
+        qs = f"path={quote(path, safe='')}" + (
+            f"&project={quote(str(pid), safe='')}" if pid is not None else ""
+        )
+        return jsonify({
+            "path": path,
+            "url": f"/api/figure?{qs}",
+            "download_url": f"/api/download?{qs}",
+            "name": os.path.basename(path),
+        })
 
     def _raw_for_plot(spec, result, plot_id, body=None):
         """Attach the raw values a plot needs but a result dict does not carry."""
+        from . import datasets
         try:
             ds_id = spec.get("dataset")
             if ds_id and not _dataset_in_scope(ds_id, body):
@@ -452,9 +529,11 @@ def create_app():
         p = request.args.get("path", "")
         if not _inside(p, config.FIG_DIR) or not os.path.isfile(p):
             return jsonify({"error": "Not found"}), 404
-        if not db.one("SELECT id FROM figure WHERE path=? AND project_id IS ?", (p, scope())):
+        real = os.path.realpath(p)
+        if not db.one("SELECT id FROM figure WHERE (path=? OR path=?) AND project_id IS ?",
+                      (p, real, scope())):
             return jsonify({"error": "Not found"}), 404
-        return send_file(p)
+        return send_file(real)
 
     @app.get("/api/figures")
     def api_figures():
@@ -484,12 +563,17 @@ def create_app():
     # ── harvest ──────────────────────────────────────────────────────────
     @app.post("/api/harvest")
     def api_harvest():
-        body = request.json or {}
+        try:
+            body = _body()
+        except ValueError as exc:
+            return jsonify({"error": str(exc)}), 400
         sid = body.get("source")
         entry = harvest.REGISTRY.get(sid)
         if not entry:
             return jsonify({"error": f"Unknown source {sid!r}"}), 400
         params = body.get("params") or {}
+        if not isinstance(params, dict):
+            return jsonify({"error": "params must be a JSON object."}), 400
         pid = scope(body)
         job = JOBS.submit("harvest", f"{entry['label']} search",
                           lambda ctl: harvest.harvest(sid, params, pid, ctl), body,
@@ -511,7 +595,11 @@ def create_app():
 
     @app.post("/api/dedup")
     def api_dedup():
-        pid = scope(request.json or {})
+        try:
+            b = _body()
+        except ValueError as exc:
+            return jsonify({"error": str(exc)}), 400
+        pid = scope(b)
         job = JOBS.submit("dedup", "Deduplicating corpus",
                           lambda ctl: screening.deduplicate(pid, ctl=ctl),
                           project_id=pid)
@@ -521,11 +609,15 @@ def create_app():
     def records_preview():
         """Count what a trim would remove before it removes it. Narrowing a
         search after the fact is normal; doing it blind is not."""
-        where, args = _record_filter(request.json or {})
+        try:
+            b = _body()
+            where, args = _record_filter(b)
+        except (TypeError, ValueError) as exc:
+            return jsonify({"error": str(exc)}), 400
         n = db.one(f"SELECT COUNT(*) c FROM record WHERE {where}", tuple(args))
         sample = db.query(f"SELECT title, year, source, doi FROM record WHERE {where} "
                           "ORDER BY year DESC LIMIT 12", tuple(args))
-        total = db.one("SELECT COUNT(*) c FROM record WHERE project_id IS ?", (scope(request.json or {}),))
+        total = db.one("SELECT COUNT(*) c FROM record WHERE project_id IS ?", (scope(b),))
         return jsonify({"matched": n["c"] if n else 0,
                         "total": total["c"] if total else 0,
                         "remaining": (total["c"] - n["c"]) if (total and n) else 0,
@@ -533,7 +625,11 @@ def create_app():
 
     @app.post("/api/records/delete")
     def records_delete():
-        where, args = _record_filter(request.json or {})
+        try:
+            b = _body()
+            where, args = _record_filter(b)
+        except (TypeError, ValueError) as exc:
+            return jsonify({"error": str(exc)}), 400
         n = db.one(f"SELECT COUNT(*) c FROM record WHERE {where}", tuple(args))
         # Screening decisions, extractions and risk-of-bias rows cascade with
         # the record, so a trim cannot leave orphaned judgements behind.
@@ -556,18 +652,32 @@ def create_app():
         # Always project-scoped. A trim in one project must never be able to
         # reach into another's corpus.
         clauses.append("project_id IS ?")
-        args.append(b["project"] if b.get("project") is not None else active_project())
+        args.append(scope(b))
         if b.get("ids"):
+            if not isinstance(b["ids"], list):
+                raise ValueError("ids must be a list.")
             marks = ",".join("?" for _ in b["ids"])
             clauses.append(f"id IN ({marks})"); args += list(b["ids"])
         if b.get("source"):
             clauses.append("source = ?"); args.append(b["source"])
         if b.get("query"):
-            clauses.append("(title LIKE ? OR abstract LIKE ?)")
-            args += [f"%{b['query']}%"] * 2
+            terms = [t.strip() for t in re.split(r"\s+OR\s+", str(b["query"]), flags=re.I) if t.strip()]
+            if terms:
+                clauses.append(" AND ".join(
+                    "(COALESCE(title,'') NOT LIKE ? AND COALESCE(abstract,'') NOT LIKE ?)"
+                    for _ in terms
+                ))
+                for t in terms:
+                    args += [f"%{t}%", f"%{t}%"]
         if b.get("not_query"):
-            clauses.append("(COALESCE(title,'') NOT LIKE ? AND COALESCE(abstract,'') NOT LIKE ?)")
-            args += [f"%{b['not_query']}%"] * 2
+            terms = [t.strip() for t in re.split(r"\s+OR\s+", str(b["not_query"]), flags=re.I) if t.strip()]
+            if terms:
+                clauses.append("(" + " OR ".join(
+                    "(COALESCE(title,'') LIKE ? OR COALESCE(abstract,'') LIKE ?)"
+                    for _ in terms
+                ) + ")")
+                for t in terms:
+                    args += [f"%{t}%", f"%{t}%"]
         if b.get("year_before"):
             clauses.append("(year IS NULL OR year < ?)"); args.append(int(b["year_before"]))
         if b.get("year_after"):
@@ -587,28 +697,45 @@ def create_app():
     # ── screening ────────────────────────────────────────────────────────
     @app.get("/api/screen/queue")
     def api_queue():
+        try:
+            limit = int(request.args.get("limit", 50))
+        except ValueError:
+            return jsonify({"error": "limit must be an integer."}), 400
         return jsonify(screening.queue(
             scope(),
             request.args.get("stage", "title_abstract"),
             request.args.get("reviewer"),
-            int(request.args.get("limit", 50)),
+            limit,
             blind=request.args.get("blind", "1") != "0"))
 
     @app.post("/api/screen/decide")
     def api_decide():
-        b = request.json or {}
-        if not _record_in_scope(b.get("record_id"), b):
+        try:
+            b = _body()
+        except ValueError as exc:
+            return jsonify({"error": str(exc)}), 400
+        record_id = b.get("record_id")
+        decision = b.get("decision")
+        if not record_id or not decision:
+            return jsonify({"error": "record_id and decision are required."}), 400
+        if not _record_in_scope(record_id, b):
             return jsonify({"error": "Record not found in this project."}), 404
-        return jsonify(screening.decide(b["record_id"], b["decision"],
-                                        b.get("stage", "title_abstract"),
-                                        b.get("reviewer"), b.get("reason")))
+        try:
+            return jsonify(screening.decide(record_id, decision,
+                                            b.get("stage", "title_abstract"),
+                                            b.get("reviewer"), b.get("reason")))
+        except ValueError as exc:
+            return jsonify({"error": str(exc)}), 400
 
     @app.post("/api/screen/undo")
     def api_undo():
         """Remove the most recent decision by this reviewer at this stage, so
         a mis-keyed include is genuinely retractable rather than just scrolled
         past."""
-        b = request.json or {}
+        try:
+            b = _body()
+        except ValueError as exc:
+            return jsonify({"error": str(exc)}), 400
         row = screening.undo_latest(scope(b), b.get("stage", "title_abstract"),
                                     b.get("reviewer"))
         if not row:
@@ -620,7 +747,10 @@ def create_app():
     def api_screen_reset():
         """Scope: stage | reviewer | all. Records are untouched; only the
         judgements go, so the corpus survives a restart of the screen."""
-        b = request.json or {}
+        try:
+            b = _body()
+        except ValueError as exc:
+            return jsonify({"error": str(exc)}), 400
         reset_scope = b.get("scope", "stage")
         project_id = scope(b)
         base = "record_id IN (SELECT id FROM record WHERE project_id IS ?)"
@@ -670,11 +800,21 @@ def create_app():
 
     @app.post("/api/extraction")
     def api_extract():
-        b = request.json or {}
-        if not _record_in_scope(b.get("record_id"), b):
+        try:
+            b = _body()
+        except ValueError as exc:
+            return jsonify({"error": str(exc)}), 400
+        record_id = b.get("record_id")
+        form_id = b.get("form_id")
+        if not record_id or not form_id:
+            return jsonify({"error": "record_id and form_id are required."}), 400
+        if not _record_in_scope(record_id, b):
             return jsonify({"error": "Record not found in this project."}), 404
-        return jsonify(screening.save_extraction(b["record_id"], b["form_id"],
-                                                 b.get("payload") or {}))
+        try:
+            return jsonify(screening.save_extraction(record_id, form_id,
+                                                     b.get("payload") or {}))
+        except ValueError as exc:
+            return jsonify({"error": str(exc)}), 400
 
     @app.get("/api/extraction")
     def api_extract_table():
@@ -689,11 +829,21 @@ def create_app():
 
     @app.post("/api/rob")
     def api_rob():
-        b = request.json or {}
-        if not _record_in_scope(b.get("record_id"), b):
+        try:
+            b = _body()
+        except ValueError as exc:
+            return jsonify({"error": str(exc)}), 400
+        record_id = b.get("record_id")
+        instrument = b.get("instrument")
+        if not record_id or not instrument:
+            return jsonify({"error": "record_id and instrument are required."}), 400
+        if not _record_in_scope(record_id, b):
             return jsonify({"error": "Record not found in this project."}), 404
-        return jsonify(screening.set_rob(b["record_id"], b["instrument"],
-                                         b.get("domains") or {}, b.get("overall")))
+        try:
+            return jsonify(screening.set_rob(record_id, instrument,
+                                             b.get("domains") or {}, b.get("overall")))
+        except ValueError as exc:
+            return jsonify({"error": str(exc)}), 400
 
     @app.get("/api/rob")
     def api_rob_summary():
@@ -713,10 +863,13 @@ def create_app():
 
     @app.post("/api/projects")
     def api_create_project():
-        b = request.json or {}
-        p = projects.create(b.get("name", ""), b.get("kind", "review"),
-                            b.get("question", ""), b.get("registered", ""),
-                            b.get("notes", ""))
+        try:
+            b = _body()
+            p = projects.create(b.get("name", ""), b.get("kind", "review"),
+                                b.get("question", ""), b.get("registered", ""),
+                                b.get("notes", ""))
+        except ValueError as exc:
+            return jsonify({"error": str(exc)}), 400
         if b.get("activate", True):
             config.update({"active_project": p["id"]})
         if b.get("adopt_unfiled"):
@@ -735,7 +888,14 @@ def create_app():
 
     @app.patch("/api/projects/<pid>")
     def api_update_project(pid):
-        return jsonify(projects.update(pid, request.json or {}))
+        try:
+            b = _body()
+        except ValueError as exc:
+            return jsonify({"error": str(exc)}), 400
+        updated = projects.update(pid, b)
+        if not updated:
+            return jsonify({"error": "Not found"}), 404
+        return jsonify(updated)
 
     @app.post("/api/projects/<pid>/activate")
     def api_activate(pid):
@@ -746,13 +906,22 @@ def create_app():
 
     @app.post("/api/projects/<pid>/stage")
     def api_stage(pid):
-        b = request.json or {}
-        projects.set_stage_note(pid, b["stage"], b.get("note"), b.get("done"))
+        try:
+            b = _body()
+        except ValueError as exc:
+            return jsonify({"error": str(exc)}), 400
+        stage = b.get("stage")
+        if not stage or not isinstance(stage, str):
+            return jsonify({"error": "stage is required."}), 400
+        projects.set_stage_note(pid, stage, b.get("note"), b.get("done"))
         return jsonify(projects.progress(pid))
 
     @app.post("/api/projects/<pid>/adopt")
     def api_adopt(pid):
-        b = request.json or {}
+        try:
+            b = _body()
+        except ValueError as exc:
+            return jsonify({"error": str(exc)}), 400
         return jsonify(projects.adopt_unfiled(
             pid, b.get("what") or ("records", "datasets", "runs", "figures")))
 
@@ -786,10 +955,13 @@ def create_app():
 
     @app.post("/api/reviewers")
     def api_add_reviewer():
-        b = request.json or {}
-        if b.get("id"):
-            return jsonify(screening.rename_reviewer(b["id"], b.get("name", "")))
-        return jsonify(screening.add_reviewer(b.get("name", ""), b.get("role", "screener")))
+        try:
+            b = _body()
+            if b.get("id"):
+                return jsonify(screening.rename_reviewer(b["id"], b.get("name", "")))
+            return jsonify(screening.add_reviewer(b.get("name", ""), b.get("role", "screener")))
+        except ValueError as exc:
+            return jsonify({"error": str(exc)}), 400
 
     @app.delete("/api/reviewers/<rid>")
     def api_del_reviewer(rid):
@@ -798,26 +970,45 @@ def create_app():
 
     @app.post("/api/screen/resolve")
     def api_resolve():
-        b = request.json or {}
-        if not _record_in_scope(b.get("record_id"), b):
+        try:
+            b = _body()
+        except ValueError as exc:
+            return jsonify({"error": str(exc)}), 400
+        record_id = b.get("record_id")
+        decision = b.get("decision")
+        if not record_id or not decision:
+            return jsonify({"error": "record_id and decision are required."}), 400
+        if not _record_in_scope(record_id, b):
             return jsonify({"error": "Record not found in this project."}), 404
-        return jsonify(screening.resolve(b["record_id"], b.get("stage", "title_abstract"),
-                                         b["decision"], b.get("rationale", ""),
-                                         b.get("by")))
+        try:
+            return jsonify(screening.resolve(record_id, b.get("stage", "title_abstract"),
+                                             decision, b.get("rationale", ""),
+                                             b.get("by")))
+        except ValueError as exc:
+            return jsonify({"error": str(exc)}), 400
 
     # ── reporting ────────────────────────────────────────────────────────
     @app.post("/api/report/sentence")
     def api_sentence():
-        b = request.json or {}
-        return jsonify({"text": reporting.sentence(b.get("result") or {}, b.get("style"))})
+        from . import reporting
+        try:
+            b = _body()
+        except ValueError as exc:
+            return jsonify({"error": str(exc)}), 400
+        res = b.get("result") or {}
+        if not isinstance(res, dict):
+            return jsonify({"error": "result must be a JSON object."}), 400
+        return jsonify({"text": reporting.sentence(res, b.get("style"))})
 
     @app.get("/api/report/methods")
     def api_methods():
+        from . import reporting
         return jsonify(reporting.methods_paragraph(request.args.get("sha"),
                                                    project_id=scope()))
 
     @app.get("/api/report/checklist/<kind>")
     def api_checklist(kind):
+        from . import reporting
         try:
             return jsonify(reporting.checklist(kind))
         except ValueError as exc:
@@ -825,16 +1016,28 @@ def create_app():
 
     @app.post("/api/report/bundle")
     def api_bundle():
-        b = request.json or {}
+        from . import reporting
         try:
-            return jsonify(reporting.bundle(b.get("dataset"), b.get("include_data", True),
-                                            project_id=scope(b)))
+            b = _body()
+            pid = scope(b)
+            res = reporting.bundle(b.get("dataset"), b.get("include_data", True),
+                                   project_id=pid)
+            bundle_pid = res.get("project_id", pid)
+            qs = f"path={quote(res['path'], safe='')}" + (
+                f"&project={quote(str(bundle_pid), safe='')}" if bundle_pid is not None else ""
+            )
+            res["download_url"] = f"/api/download?{qs}"
+            return jsonify(res)
         except ValueError as exc:
             return jsonify({"error": str(exc)}), 400
 
     @app.post("/api/report/prereg")
     def api_prereg():
-        b = request.json or {}
+        from . import reporting
+        try:
+            b = _body()
+        except ValueError as exc:
+            return jsonify({"error": str(exc)}), 400
         return jsonify(reporting.prereg_draft(b.get("question", ""),
                                               b.get("outcomes", ""),
                                               b.get("hypotheses", "")))
@@ -842,10 +1045,21 @@ def create_app():
     @app.get("/api/download")
     def api_download():
         p = request.args.get("path", "")
-        if not (_inside(p, config.EXPORT_DIR) or _inside(p, config.FIG_DIR)) \
-                or not os.path.isfile(p):
+        if not p or not os.path.isfile(p):
             return jsonify({"error": "Not found"}), 404
-        return send_file(p, as_attachment=True)
+        real = os.path.realpath(p)
+        pid = scope()
+        if _inside(real, config.FIG_DIR):
+            if not db.one("SELECT id FROM figure WHERE (path=? OR path=?) AND project_id IS ?",
+                          (p, real, pid)):
+                return jsonify({"error": "Not found"}), 404
+            return send_file(real, as_attachment=True)
+        if _inside(real, config.EXPORT_DIR):
+            if not db.one("SELECT id FROM export_bundle WHERE (path=? OR path=?) AND project_id IS ?",
+                          (p, real, pid)):
+                return jsonify({"error": "Not found"}), 404
+            return send_file(real, as_attachment=True)
+        return jsonify({"error": "Not found"}), 404
 
     # ── wholesale clearing ───────────────────────────────────────────────
     #
@@ -866,69 +1080,73 @@ def create_app():
 
     @app.get("/api/reset/scopes")
     def reset_scopes():
+        pid = scope()
         out = []
         for key, (label, desc) in RESET_SCOPES.items():
             out.append({"id": key, "label": label, "description": desc,
-                        "count": _reset_count(key)})
+                        "count": _reset_count(key, pid)})
         return jsonify(out)
 
-    def _reset_count(scope):
+    def _reset_count(reset_scope, pid):
         # Project-local. Clearing the corpus in one project must not touch
         # another's, which is the whole point of projects existing.
-        pid = active_project()
         one = lambda q, a=(): (db.one(q, a) or {}).get("c", 0)
-        if scope == "figures":
+        if reset_scope == "figures":
             return one("SELECT COUNT(*) c FROM figure WHERE project_id IS ?", (pid,))
-        if scope == "runs":
+        if reset_scope == "runs":
             return one("SELECT COUNT(*) c FROM analysis_run WHERE project_id IS ?", (pid,))
-        if scope == "screening":
+        if reset_scope == "screening":
             return one("SELECT COUNT(*) c FROM screen s JOIN record r "
                        "ON r.id = s.record_id WHERE r.project_id IS ?", (pid,))
-        if scope == "extraction":
+        if reset_scope == "extraction":
             return (one("SELECT COUNT(*) c FROM extraction e JOIN record r "
                         "ON r.id = e.record_id WHERE r.project_id IS ?", (pid,))
                     + one("SELECT COUNT(*) c FROM rob rb JOIN record r "
                           "ON r.id = rb.record_id WHERE r.project_id IS ?", (pid,)))
-        if scope == "corpus":
+        if reset_scope == "corpus":
             return one("SELECT COUNT(*) c FROM record WHERE project_id IS ?", (pid,))
-        if scope == "datasets":
+        if reset_scope == "datasets":
             return one("SELECT COUNT(*) c FROM dataset WHERE project_id IS ?", (pid,))
-        if scope == "cache":
+        if reset_scope == "cache":
             try:
                 return len(os.listdir(config.CACHE_DIR))
             except OSError:
                 return 0
-        if scope == "everything":
-            return sum(_reset_count(k) for k in RESET_SCOPES if k != "everything")
+        if reset_scope == "everything":
+            return sum(_reset_count(k, pid) for k in RESET_SCOPES if k != "everything")
         return 0
 
     @app.post("/api/reset")
     def do_reset():
-        b = request.json or {}
-        scope = b.get("scope")
-        if scope not in RESET_SCOPES:
-            return jsonify({"error": f"Unknown scope {scope!r}."}), 400
+        try:
+            b = _body()
+        except ValueError as exc:
+            return jsonify({"error": str(exc)}), 400
+        reset_scope = b.get("scope")
+        pid = scope(b)
+        if reset_scope not in RESET_SCOPES:
+            return jsonify({"error": f"Unknown scope {reset_scope!r}."}), 400
         if b.get("confirm") is not True:
             return jsonify({"error": "This needs an explicit confirmation.",
-                            "would_delete": _reset_count(scope)}), 400
-        n = _reset_count(scope)
-        targets = [scope] if scope != "everything" else \
+                            "would_delete": _reset_count(reset_scope, pid)}), 400
+        n = _reset_count(reset_scope, pid)
+        targets = [reset_scope] if reset_scope != "everything" else \
             [k for k in RESET_SCOPES if k != "everything"]
-        pid = active_project()
 
         # Gather paths before changing the ledger. Filesystem deletion cannot
         # participate in SQLite's transaction, so database state is committed
         # atomically first and best-effort file cleanup follows.
         figure_files = []
+        dataset_ids = []
         dataset_files = []
         if "figures" in targets:
             figure_files = [f.get("path") for f in
                             db.query("SELECT path FROM figure WHERE project_id IS ?", (pid,))
                             if f.get("path")]
         if "datasets" in targets:
-            dataset_files = [d.get("path") for d in
-                             db.query("SELECT path FROM dataset WHERE project_id IS ?", (pid,))
-                             if d.get("path")]
+            drows = db.query("SELECT id, path FROM dataset WHERE project_id IS ?", (pid,))
+            dataset_ids = [d["id"] for d in drows if d.get("id")]
+            dataset_files = [d.get("path") for d in drows if d.get("path")]
 
         with db.transaction():
             for t in targets:
@@ -962,7 +1180,8 @@ def create_app():
                 except OSError:
                     pass
         if "datasets" in targets:
-            datasets._cache.clear()
+            from . import datasets
+            datasets.cache_evict(dataset_ids)
             for path in dataset_files:
                 try:
                     if path and os.path.exists(path):
@@ -981,7 +1200,7 @@ def create_app():
                         os.remove(path)
                 except OSError:
                     pass
-        return jsonify({"ok": True, "scope": scope, "deleted": n})
+        return jsonify({"ok": True, "scope": reset_scope, "deleted": n})
 
     # ── jobs ─────────────────────────────────────────────────────────────
     @app.get("/api/jobs")

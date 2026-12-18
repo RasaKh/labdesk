@@ -83,5 +83,12 @@ def create_audit_bundle(project_id: str, include_data=False) -> dict:
                     archive.write(path, path.relative_to(stage).as_posix())
     finally:
         shutil.rmtree(stage, ignore_errors=True)
+    db.insert("export_bundle", {
+        "id": export_id,
+        "project_id": project_id,
+        "path": os.path.realpath(str(final)),
+        "kind": "audit_bundle",
+        "created_at": time.time(),
+    })
     return {"id": export_id, "path": str(final), "size_bytes": final.stat().st_size,
             "reproducibility_status": reproducibility, "omissions": omissions}

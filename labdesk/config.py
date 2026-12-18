@@ -8,7 +8,9 @@ entries in the test registry are runnable.
 """
 
 import importlib
+import importlib.util
 import json
+import math
 import os
 import tempfile
 import threading
@@ -169,12 +171,113 @@ def public(cfg=None):
     return out
 
 
-def update(patch):
+_FLOAT_RANGES = {
+    "alpha": (0.0, 1.0, True),
+    "ci_level": (0.0, 1.0, True),
+    "p_min_display": (0.0, 1.0, True),
+    "fig_width_mm": (20.0, 500.0, False),
+    "harvest_cache_hours": (0.0, 720.0, False),
+    "harvest_rate_limit": (0.1, 50.0, False),
+}
+_INT_RANGES = {
+    "ui_scale": (70, 200),
+    "fig_dpi": (72, 1200),
+    "decimals": (0, 10),
+    "p_decimals": (0, 10),
+    "max_concurrent_jobs": (1, 16),
+    "keep_job_history": (10, 5000),
+    "backup_keep": (1, 100),
+    "multiplicity_nag_after": (1, 1000),
+}
+_ENUMS = {
+    "fig_format": {"png", "pdf", "svg", "tiff", "eps"},
+    "theme": {"daylight", "bench"},
+    "typeface": {"site", "instrument"},
+    "assumption_policy": {"warn", "block", "auto_fallback"},
+    "stats_report_style": {"apa", "vancouver", "plain"},
+    "error_bar_default": {"sd", "sem", "ci95"},
+}
+_BOOL_KEYS = {
+    "exact_p_in_plots",
+    "software_footer",
+    "greyscale_check",
+    "confirm_destructive",
+    "provenance_strict",
+}
+_STR_KEYS = {
+    "ns_label",
+    "multiplicity_default",
+    "citation_style",
+    "palette",
+    "ncbi_api_key",
+    "ncbi_email",
+    "semantic_scholar_key",
+}
+
+
+def _validate_patch(patch):
+    if not isinstance(patch, dict):
+        raise ValueError("Settings update must be a JSON object.")
     unknown = set(patch) - PUBLIC_KEYS - {"active_project"}
     if unknown:
         raise ValueError("Unknown setting(s): " + ", ".join(sorted(unknown)))
+    clean = {}
+    for key, val in patch.items():
+        if key in _FLOAT_RANGES:
+            lo, hi, strict = _FLOAT_RANGES[key]
+            if isinstance(val, bool) or not isinstance(val, (int, float)):
+                raise ValueError(f"{key} must be a number.")
+            num = float(val)
+            if not math.isfinite(num) or ((num <= lo or num >= hi) if strict else (num < lo or num > hi)):
+                op = f"between {lo} and {hi}"
+                raise ValueError(f"{key} must be {op}.")
+            clean[key] = num
+        elif key in _INT_RANGES:
+            lo, hi = _INT_RANGES[key]
+            if isinstance(val, bool) or not isinstance(val, int):
+                raise ValueError(f"{key} must be an integer.")
+            if val < lo or val > hi:
+                raise ValueError(f"{key} must be between {lo} and {hi}.")
+            clean[key] = val
+        elif key in _ENUMS:
+            if not isinstance(val, str) or val not in _ENUMS[key]:
+                raise ValueError(f"{key} must be one of: {', '.join(sorted(_ENUMS[key]))}.")
+            clean[key] = val
+        elif key in _BOOL_KEYS:
+            if not isinstance(val, bool):
+                raise ValueError(f"{key} must be a boolean.")
+            clean[key] = val
+        elif key in _STR_KEYS:
+            if not isinstance(val, str):
+                raise ValueError(f"{key} must be a string.")
+            clean[key] = val
+        elif key in ("seed", "config_version"):
+            if isinstance(val, bool) or not isinstance(val, int):
+                raise ValueError(f"{key} must be an integer.")
+            clean[key] = val
+        elif key == "star_thresholds":
+            if not isinstance(val, list) or not all(
+                isinstance(item, (list, tuple))
+                and len(item) == 2
+                and not isinstance(item[0], bool)
+                and isinstance(item[0], (int, float))
+                and math.isfinite(float(item[0]))
+                and 0.0 < float(item[0]) < 1.0
+                and isinstance(item[1], str)
+                for item in val
+            ):
+                raise ValueError("star_thresholds must be a list of [threshold, label] pairs.")
+            clean[key] = [[float(item[0]), item[1]] for item in val]
+        elif key == "active_project":
+            if val is not None and not isinstance(val, str):
+                raise ValueError("active_project must be a string or null.")
+            clean[key] = val
+    return clean
+
+
+def update(patch):
+    clean = _validate_patch(patch)
     with _lock:
-        clean = dict(patch)
         for key in SECRET_KEYS:
             if clean.get(key) == "":
                 clean.pop(key)
@@ -216,8 +319,7 @@ _dep_cache = {}
 def have(mod):
     if mod not in _dep_cache:
         try:
-            importlib.import_module(mod)
-            _dep_cache[mod] = True
+            _dep_cache[mod] = importlib.util.find_spec(mod) is not None
         except Exception:
             _dep_cache[mod] = False
     return _dep_cache[mod]

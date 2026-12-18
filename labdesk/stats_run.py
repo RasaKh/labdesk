@@ -191,11 +191,11 @@ def adjust_p(pvals, method="holm"):
         adj = 1 - (1 - ranked) ** n
     elif method == "holm":
         adj = np.maximum.accumulate(np.minimum(1, ranked * (n - np.arange(n))))
-    elif method == "fdr_bh":
+    elif method in ("fdr_bh", "bh"):
         adj = np.minimum.accumulate(
             (ranked * n / (np.arange(n) + 1))[::-1])[::-1]
         adj = np.minimum(1, adj)
-    elif method == "fdr_by":
+    elif method in ("fdr_by", "by"):
         c = np.sum(1.0 / (np.arange(n) + 1))
         adj = np.minimum.accumulate(
             (ranked * n * c / (np.arange(n) + 1))[::-1])[::-1]
@@ -404,13 +404,21 @@ def runners():
 
 
 def versions():
+    import importlib.metadata as im
     import sys
     out = {"python": sys.version.split()[0]}
-    for m in ("numpy", "pandas", "scipy", "statsmodels", "pingouin", "lifelines",
-              "sklearn", "matplotlib"):
+    for mod, dist in (
+        ("numpy", "numpy"),
+        ("pandas", "pandas"),
+        ("scipy", "scipy"),
+        ("statsmodels", "statsmodels"),
+        ("pingouin", "pingouin"),
+        ("lifelines", "lifelines"),
+        ("sklearn", "scikit-learn"),
+        ("matplotlib", "matplotlib"),
+    ):
         try:
-            import importlib
-            out[m] = getattr(importlib.import_module(m), "__version__", "?")
+            out[mod] = im.version(dist)
         except Exception:
             pass
     return out

@@ -2,7 +2,7 @@
 
 A workbench for clinical research. Search the literature, screen it, extract
 from it, hold your own data alongside it, run the statistics, draw the figures,
-and produce something a reviewer can re-run.
+and produce results a reviewer can re-run.
 
 ```bash
 pip install -r requirements.txt
@@ -79,23 +79,23 @@ errors, on the log scale for ratio measures, ready for the meta-analysis.
 
 ### Statistics
 
-103 tests across 15 groups, 58 implemented. Two-group and factorial comparisons,
+103 tests across 15 groups, 62 implemented. Two-group and factorial comparisons,
 rank-based equivalents, post-hoc families, categorical and proportion measures,
 correlation and agreement, regression from linear through mixed-effects,
-survival, diagnostic accuracy, meta-analysis with heterogeneity and bias
+survival (Kaplan-Meier and Cox), diagnostic accuracy, meta-analysis with heterogeneity and bias
 diagnostics, causal and epidemiological methods, power in any direction, and
 bench assays including qPCR and ELISA curve fitting.
 
 Everything declared but not yet implemented appears in the interface, validates
 its inputs, and returns the exact function signature to write.
 
-The Analysis pane starts with a deterministic compatibility guide rather than
-forcing the researcher to begin from a test name. The guide connects the reviewed
+The Analysis pane starts with a deterministic compatibility guide, so the
+researcher does not have to begin from a test name. The guide connects the reviewed
 variable dictionary to the role requirements already declared in the statistics
 registry: for example, a continuous outcome plus a two-level grouping variable can
 expose the compatible two-group methods, while a binary outcome can narrow the
 regression family. Selecting variables can prefill those roles. This is constraint
-matching, not an AI statistician: it does not infer the scientific question, causal
+matching. It does not infer the scientific question, causal
 structure, estimand, or the method that should be reported. The complete method
 library remains available as the manual/expert route.
 
@@ -164,21 +164,6 @@ count.
 Running another test costs almost nothing, and without a count of how many
 were run, the reported alpha means little.
 
-### Look like it belongs
-
-Two themes. Daylight is the default and is built from the palette at
-dr.khosrofar.me: the same #e9eaec ground, white panels, #c7cbd1 rules, the navy
-masthead with its ink underline, square edges and striped table rows, set in
-Georgia and Arial. Moving between the site and the tool should not
-feel like moving between two programs. Bench is the dark theme for long
-sessions and for judging figures without a white field around them.
-
-The stain palette carries across both. Hematoxylin violet marks anything
-active, eosin pink is reserved for statistical significance, and nine other
-tints stay bound to their content families. Each has a light variant darkened
-for a white ground; every one clears WCAG AA in both themes. Typeface is
-switchable independently, and interface scale is a slider.
-
 ### Handbook
 
 A built-in handbook, seventeen articles across five sections, covering the
@@ -190,7 +175,7 @@ an article jump to the pane being described.
 
 ## Install
 
-Only `flask numpy pandas scipy matplotlib` are hard requirements. Everything
+`flask`, `numpy`, `pandas`, `scipy`, `matplotlib`, and `pyarrow` are hard requirements. Everything
 else is optional, and a test that needs a missing package is greyed out in the
 interface with the exact pip line shown, rather than failing at run time.
 
@@ -215,8 +200,8 @@ limit from 3 to 10 requests per second.
 
 | | Declared | Implemented |
 |---|---|---|
-| Statistical tests | 103 in 15 groups | 58 |
-| Figure types | 47 in 6 groups | 33 |
+| Statistical tests | 103 in 15 groups | 62 |
+| Figure types | 47 in 6 groups | 30 |
 | Literature and data sources | 25 in 5 groups | 10 |
 | Risk of bias instruments | 4 | 4 |
 | Reporting checklists | 7 | 7 |
@@ -322,3 +307,7 @@ categories can all be cleared, but each says what it will remove and what will
 survive first. Removing a dataset asks whether the analyses go with it and
 defaults to keeping them, because the data going away should not erase the
 record that the work happened.
+
+## Version 0.2 architecture
+
+Version 0.2 adds immutable dataset/dictionary revisions, bound analysis attempts, durable job history, explicit project-scoped v1 APIs, verified backups, and auditable exports. See `ARCHITECTURE.md`, `MIGRATIONS.md`, `VALIDATION.md`, and `USER_GUIDE.md`.
