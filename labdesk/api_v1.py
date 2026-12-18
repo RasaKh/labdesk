@@ -7,10 +7,25 @@ import os
 import time
 
 from flask import Blueprint, Response, jsonify, request
+from werkzeug.exceptions import BadRequest
 from werkzeug.utils import secure_filename
 
 from . import analysis_guide, config, db, projects
 from .jobs import JOBS, sse
+
+
+class _BadJsonBody(BadRequest):
+    pass
+
+
+def _json_dict():
+    raw = request.get_data(cache=True)
+    if not raw or not raw.strip():
+        return {}
+    parsed = request.get_json(silent=True)
+    if not isinstance(parsed, dict):
+        raise _BadJsonBody("Request body must be a JSON object.")
+    return parsed
 
 
 def _error(code, message, status, fields=None, retryable=False):
@@ -25,6 +40,10 @@ def _project(pid):
 
 def create_blueprint():
     bp = Blueprint("api_v1", __name__, url_prefix="/api/v1")
+
+    @bp.errorhandler(_BadJsonBody)
+    def handle_bad_json_body(exc):
+        return _error("invalid_json", exc.description, 400)
 
     @bp.get("/capabilities")
     def capabilities():
@@ -42,7 +61,7 @@ def create_blueprint():
 
     @bp.post("/projects")
     def create_project():
-        body = request.get_json(silent=True) or {}
+        body = _json_dict()
         if not str(body.get("name") or "").strip():
             return _error("invalid_project", "Project name is required.", 422,
                           {"name": "required"})
@@ -63,10 +82,11 @@ def create_blueprint():
     def update_project(pid):
         if not _project(pid):
             return _error("not_found", "Project not found.", 404)
+        body = _json_dict()
         expected = request.headers.get("If-Match")
         try:
             expected = int(expected.strip('"')) if expected is not None else None
-            return jsonify(projects.update(pid, request.get_json(silent=True) or {}, expected))
+            return jsonify(projects.update(pid, body, expected))
         except (ValueError, RuntimeError) as exc:
             return _error("revision_conflict", str(exc), 409)
 
@@ -114,7 +134,7 @@ def create_blueprint():
     @bp.post("/projects/<pid>/datasets/<did>/versions")
     def transform(pid, did):
         from . import revisions
-        body = request.get_json(silent=True) or {}
+        body = _json_dict()
         try:
             row = revisions.transform(pid, did, body.get("parent_id"),
                                       body.get("operation") or {})
@@ -159,7 +179,7 @@ def create_blueprint():
     @bp.post("/projects/<pid>/datasets/<did>/dictionary-revisions")
     def set_dictionary(pid, did):
         from . import revisions
-        body = request.get_json(silent=True) or {}
+        body = _json_dict()
         try:
             row = revisions.create_dictionary(pid, did, body.get("payload") or {},
                                               body.get("expected_revision"))
@@ -174,7 +194,7 @@ def create_blueprint():
     @bp.post("/projects/<pid>/analysis/compatible")
     def compatible(pid):
         from . import revisions
-        body = request.get_json(silent=True) or {}
+        body = _json_dict()
         try:
             dictionary = revisions.dictionary(pid, body.get("dataset"),
                                               body.get("dictionary_revision_id"))
@@ -192,9 +212,10 @@ def create_blueprint():
     def preflight(pid):
         if not _project(pid):
             return _error("not_found", "Project not found.", 404)
+        body = _json_dict()
         from . import attempts
         try:
-            return jsonify(attempts.preflight(pid, request.get_json(silent=True) or {}))
+            return jsonify(attempts.preflight(pid, body))
         except attempts.Conflict as exc:
             return _error("revision_conflict", str(exc), 409)
         except (ValueError, KeyError) as exc:
@@ -202,9 +223,10 @@ def create_blueprint():
 
     @bp.post("/projects/<pid>/analysis-attempts")
     def submit_attempt(pid):
+        body = _json_dict()
         from . import attempts
         try:
-            row = attempts.submit(pid, request.get_json(silent=True) or {},
+            row = attempts.submit(pid, body,
                                   request.headers.get("Idempotency-Key"))
             return jsonify(row), 202
         except attempts.Conflict as exc:
@@ -277,7 +299,7 @@ def create_blueprint():
     @bp.post("/projects/<pid>/exports")
     def export_project(pid):
         from . import exports_v1
-        body = request.get_json(silent=True) or {}
+        body = _json_dict()
         if body.get("mode", "audit") != "audit":
             return _error("unsupported_export", "Only audit export is implemented in v1.", 422)
         try:
@@ -296,7 +318,7 @@ def create_blueprint():
     @bp.post("/projects/<pid>/analysis-drafts")
     def save_analysis_draft(pid):
         from . import workflow
-        body = request.get_json(silent=True) or {}
+        body = _json_dict()
         try:
             return jsonify(workflow.save_draft(pid, body.get("name", "Primary analysis"),
                                                body.get("spec") or {},
@@ -314,7 +336,7 @@ def create_blueprint():
     @bp.post("/projects/<pid>/hypothesis-families")
     def create_hypothesis_family(pid):
         from . import workflow
-        body = request.get_json(silent=True) or {}
+        body = _json_dict()
         try:
             return jsonify(workflow.create_family(
                 pid, body.get("name", ""), body.get("alpha", config.get("alpha", .05)),
@@ -326,7 +348,7 @@ def create_blueprint():
     @bp.post("/projects/<pid>/report-snapshots")
     def create_report_snapshot(pid):
         from . import workflow
-        body = request.get_json(silent=True) or {}
+        body = _json_dict()
         try:
             return jsonify(workflow.create_report_snapshot(
                 pid, body.get("title", ""), body.get("selection") or {},
@@ -352,7 +374,7 @@ def create_blueprint():
     @bp.post("/projects/<pid>/records/<rid>/report")
     def ensure_evidence_report(pid, rid):
         from . import evidence
-        body = request.get_json(silent=True) or {}
+        body = _json_dict()
         try:
             return jsonify(evidence.ensure_report(
                 pid, rid, body.get("report_kind", "publication"))), 201
@@ -371,7 +393,7 @@ def create_blueprint():
         from . import evidence
         if not _project(pid):
             return _error("not_found", "Project not found.", 404)
-        body = request.get_json(silent=True) or {}
+        body = _json_dict()
         try:
             return jsonify(evidence.create_study(
                 pid, body.get("label", ""), body.get("report_ids") or [],
@@ -415,7 +437,7 @@ def create_blueprint():
     @bp.post("/backups/verify")
     def verify_backup():
         from . import backup
-        body = request.get_json(silent=True) or {}
+        body = _json_dict()
         path = os.path.realpath(str(body.get("path") or ""))
         root = os.path.realpath(config.BACKUP_DIR)
         if not path or os.path.commonpath([path, root]) != root:

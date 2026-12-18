@@ -1744,13 +1744,18 @@ async function judge(decision){
   if(!r) return;
   if(!STATE.reviewer) return toast('Choose a reviewer first.','err');
   const reason=decision==='exclude'?(STATE.reason||null):null;
+  let res;
   try{
-    await api('/api/screen/decide',{method:'POST',body:JSON.stringify({
+    res=await api('/api/screen/decide',{method:'POST',body:JSON.stringify({
       record_id:r.id, decision, stage:STATE.stage,
       reviewer:STATE.reviewer, reason
     })});
   }catch(e){
     toast(e.message||'Could not save decision.','err'); return;
+  }
+  if(res && res.error){
+    toast(typeof res.error==='string'?res.error:(res.error.message||'Could not save decision.'),'err');
+    return;
   }
   STATE.reason=null;
   STATE.qi++;
@@ -1768,6 +1773,10 @@ async function doUndo(){
     })});
   }catch(e){
     toast(e.message||'Could not undo.','err'); return;
+  }
+  if(res && res.error){
+    toast(typeof res.error==='string'?res.error:(res.error.message||'Could not undo.'),'err');
+    return;
   }
   toast(res.ok?('Undid: '+res.undone):(res.message||'Nothing to undo'), res.ok?'ok':'');
   await loadQueue();

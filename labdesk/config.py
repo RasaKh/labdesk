@@ -104,9 +104,19 @@ def load_config():
 
 def save_config(cfg):
     with _lock:
+        os.makedirs(os.path.dirname(CONF_PATH) or ".", exist_ok=True)
         tmp = CONF_PATH + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as fh:
-            json.dump(cfg, fh, indent=2)
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            os.fchmod(fd, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fd = None
+                json.dump(cfg, fh, indent=2)
+                fh.flush()
+        except Exception:
+            if fd is not None:
+                os.close(fd)
+            raise
         os.replace(tmp, CONF_PATH)
 
 

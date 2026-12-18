@@ -463,13 +463,15 @@ def create_app():
             spec = json.loads(r["spec"] or "{}")
         else:
             spec = body.get("spec") or {}
+        if not isinstance(spec, dict):
+            return jsonify({"error": "spec must be a JSON object."}), 400
         if result is None:
             result = {}
         elif not isinstance(result, dict):
             return jsonify({"error": "result must be a JSON object."}), 400
         result.setdefault("project_id", scope(body))
-        data = _raw_for_plot(spec, result, body.get("plot"), body)
         try:
+            data = _raw_for_plot(spec, result, body.get("plot"), body)
             path = plots_run.render(body.get("plot"), result, body.get("params") or {}, data)
         except NotImplementedError as exc:
             return jsonify({"error": str(exc), "not_implemented": True}), 501
@@ -490,6 +492,12 @@ def create_app():
         """Attach the raw values a plot needs but a result dict does not carry."""
         from . import datasets
         try:
+            roles = spec.get("roles") or {}
+        except Exception:
+            return None
+        if not isinstance(roles, dict):
+            raise ValueError("roles must be a JSON object.")
+        try:
             ds_id = spec.get("dataset")
             if ds_id and not _dataset_in_scope(ds_id, body):
                 return None
@@ -498,7 +506,6 @@ def create_app():
             return None
         if df is None:
             return None
-        roles = spec.get("roles") or {}
 
         def first(k):
             v = roles.get(k)
@@ -506,19 +513,23 @@ def create_app():
 
         import pandas as pd
         dv, group = first("dv"), first("group")
-        if dv and group and dv in df.columns and group in df.columns:
+        if (isinstance(dv, str) and isinstance(group, str)
+                and dv in df.columns and group in df.columns):
             out = {}
             for lvl, sub in df.groupby(group, dropna=True, observed=True):
                 out[str(lvl)] = pd.to_numeric(sub[dv], errors="coerce").dropna().tolist()
             return out
         if plot_id in ("qq", "hist"):
-            col = dv or first("vars") or (roles.get("vars") or [None])[0]
-            if col and col in df.columns:
+            vs_raw = roles.get("vars")
+            first_var = vs_raw[0] if isinstance(vs_raw, list) and vs_raw else None
+            col = dv or first("vars") or first_var
+            if isinstance(col, str) and col in df.columns:
                 return {"values": pd.to_numeric(df[col], errors="coerce").dropna().tolist(),
                         "label": col}
         if plot_id == "scatter_fit":
             vs = roles.get("vars") or []
-            if len(vs) >= 2:
+            if (isinstance(vs, list) and len(vs) >= 2
+                    and all(isinstance(c, str) and c in df.columns for c in vs[:2])):
                 pair = df[vs[:2]].apply(pd.to_numeric, errors="coerce").dropna()
                 return {"x": pair[vs[0]].tolist(), "y": pair[vs[1]].tolist(),
                         "xlabel": vs[0], "ylabel": vs[1]}

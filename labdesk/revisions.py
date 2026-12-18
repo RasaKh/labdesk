@@ -342,7 +342,7 @@ def transform(project_id: str, dataset_id: str, parent_id: str,
                      (path, datasets.sha256_of_frame(out), canonical_json(inferred),
                       datasets.sha256_of_dictionary(inferred), len(out), out.shape[1],
                       vid, did, dataset_id, project_id))
-        datasets._cache.pop(dataset_id, None)
+        datasets.cache_pop(dataset_id)
     except Exception:
         try:
             os.remove(path)

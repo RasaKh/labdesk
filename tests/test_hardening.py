@@ -881,5 +881,218 @@ class SecurityAndHardeningRegressionTests(TempDatabaseCase):
             plt.close("all")
 
 
+class ResidualHardeningRegressionTests(TempDatabaseCase):
+    def setUp(self):
+        super().setUp()
+        from labdesk import backup, config, exports_v1, plots_run, revisions
+        self._extra_orig = {
+            "rev_data": revisions.DATA_DIR,
+            "cfg_fig": config.FIG_DIR,
+            "plots_fig": plots_run.FIG_DIR,
+            "cfg_exp": config.EXPORT_DIR,
+            "v1_exp": exports_v1.EXPORT_DIR,
+            "rep_exp": reporting.EXPORT_DIR,
+            "cfg_bak": config.BACKUP_DIR,
+            "bak_dir": backup.BACKUP_DIR,
+        }
+        for sub in ("figures", "exports", "backups"):
+            (self.root / sub).mkdir(exist_ok=True)
+        revisions.DATA_DIR = str(self.root / "data")
+        config.FIG_DIR = str(self.root / "figures")
+        plots_run.FIG_DIR = str(self.root / "figures")
+        config.EXPORT_DIR = str(self.root / "exports")
+        exports_v1.EXPORT_DIR = str(self.root / "exports")
+        reporting.EXPORT_DIR = str(self.root / "exports")
+        config.BACKUP_DIR = str(self.root / "backups")
+        backup.BACKUP_DIR = str(self.root / "backups")
+
+    def tearDown(self):
+        from labdesk import backup, config, exports_v1, plots_run, revisions
+        revisions.DATA_DIR = self._extra_orig["rev_data"]
+        config.FIG_DIR = self._extra_orig["cfg_fig"]
+        plots_run.FIG_DIR = self._extra_orig["plots_fig"]
+        config.EXPORT_DIR = self._extra_orig["cfg_exp"]
+        exports_v1.EXPORT_DIR = self._extra_orig["v1_exp"]
+        reporting.EXPORT_DIR = self._extra_orig["rep_exp"]
+        config.BACKUP_DIR = self._extra_orig["cfg_bak"]
+        backup.BACKUP_DIR = self._extra_orig["bak_dir"]
+        super().tearDown()
+
+    def test_app_js_judge_and_undo_surface_error_toast_and_abort_advance(self):
+        import subprocess
+        app_js = Path(__file__).resolve().parent.parent / "labdesk" / "static" / "app.js"
+        script = r"""
+const fs = require("fs");
+const vm = require("vm");
+const src = fs.readFileSync(process.argv[1], "utf8").split("// ── boot")[0];
+const appended = [];
+let loaded = 0, shown = 0;
+const sandbox = {
+  console, JSON, Math, Number, String, Array, Object, Boolean, Error, Promise, Date, RegExp, encodeURIComponent,
+  setTimeout: () => {},
+  window: { addEventListener() {} },
+  document: {
+    querySelector: () => null,
+    querySelectorAll: () => [],
+    createElement: (t) => ({tagName: t, className: "", innerHTML: "", style: {}, dataset: {}, appendChild() {}, setAttribute() {}, remove() {}}),
+    body: { appendChild(n) { appended.push(n); } },
+    addEventListener() {},
+    documentElement: { dataset: {}, style: { setProperty() {} } },
+  },
+  sessionStorage: { getItem: () => null, setItem() {} },
+  fetch: async () => { throw new Error("unexpected fetch"); },
+  __appended: appended,
+  __incLoaded: () => { loaded++; },
+  __incShown: () => { shown++; },
+  __counts: () => ({ loaded, shown }),
+  __fail: (e) => { console.error(e); process.exit(1); },
+  __done: () => {},
+};
+const harness = `
+loadQueue = async () => { __incLoaded(); };
+showCurrent = () => { __incShown(); };
+(async () => {
+  STATE.queue = [{id: "r1"}, {id: "r2"}];
+  STATE.qi = 0;
+  STATE.reviewer = "rev1";
+  STATE.reason = "Wrong population";
+  fetch = async () => ({ ok: false, status: 404, json: async () => ({ error: "Record not found in this project." }) });
+  await judge("exclude");
+  if (STATE.qi !== 0) throw new Error("judge advanced qi on error: " + STATE.qi);
+  if (STATE.reason !== "Wrong population") throw new Error("judge cleared reason on error");
+  if (__counts().shown !== 0 || __counts().loaded !== 0) throw new Error("judge updated view on error");
+  if (__appended.length !== 1 || __appended[0].className !== "toast err" || !__appended[0].innerHTML.includes("Record not found")) {
+    throw new Error("missing judge error toast: " + JSON.stringify(__appended));
+  }
+
+  __appended.length = 0;
+  fetch = async () => ({ ok: true, status: 200, json: async () => ({ ok: true }) });
+  await judge("exclude");
+  if (STATE.qi !== 1 || STATE.reason !== null || __counts().shown !== 1) throw new Error("judge success path broke");
+
+  fetch = async () => ({ ok: false, status: 400, json: async () => ({ error: "Request body must be a JSON object." }) });
+  await doUndo();
+  if (__counts().loaded !== 0) throw new Error("doUndo reloaded queue on error");
+  if (__appended.length !== 1 || __appended[0].className !== "toast err" || !__appended[0].innerHTML.includes("JSON object")) {
+    throw new Error("missing doUndo error toast: " + JSON.stringify(__appended));
+  }
+
+  __appended.length = 0;
+  fetch = async () => ({ ok: true, status: 200, json: async () => ({ ok: true, undone: "exclude" }) });
+  await doUndo();
+  if (__counts().loaded !== 1 || __appended[0].className !== "toast ok" || !__appended[0].innerHTML.includes("Undid: exclude")) {
+    throw new Error("doUndo success path broke");
+  }
+  __done();
+})().catch(__fail);
+`;
+vm.runInNewContext(src + "\n" + harness, sandbox);
+"""
+        proc = subprocess.run(["node", "-e", script, str(app_js)], capture_output=True, text=True, check=False)
+        self.assertEqual(0, proc.returncode, proc.stderr or proc.stdout)
+
+    def test_plot_endpoint_rejects_malformed_spec_or_roles_with_400(self):
+        from labdesk.api import create_app
+        did = self.csv_dataset(pd.DataFrame({"x": [1.0, 2.0, 3.0, 4.0], "g": ["a", "a", "b", "b"]}))
+        app = create_app()
+        app.testing = True
+        client = app.test_client()
+
+        bad_payloads = [
+            {"plot": "qq", "spec": {"dataset": did, "roles": ["not-a-dict"]}, "result": {"kind": "table"}},
+            {"plot": "bar_sig", "spec": {"dataset": did, "roles": "bad"},
+             "result": {"kind": "groups", "groups": [{"label": "a", "mean": 1.5, "sd": 0.5, "n": 2},
+                                                     {"label": "b", "mean": 3.5, "sd": 0.5, "n": 2}]}},
+            {"plot": "qq", "spec": "not-a-dict", "result": {"kind": "table"}},
+            {"plot": "scatter_fit", "spec": {"dataset": did, "roles": {"vars": "ab"}}, "result": {}},
+        ]
+        for payload in bad_payloads:
+            resp = client.post("/api/plot?project=p1", json=payload)
+            self.assertEqual(400, resp.status_code, (payload, resp.get_json()))
+
+        good = client.post("/api/plot?project=p1",
+                           json={"plot": "qq", "spec": {"dataset": did, "roles": {"vars": ["x"]}},
+                                 "result": {"kind": "table"}})
+        self.assertEqual(200, good.status_code, good.get_json())
+
+    def test_revisions_transform_evicts_cache_via_locked_cache_pop(self):
+        from unittest.mock import patch
+        from labdesk import revisions
+        did = self.csv_dataset(pd.DataFrame({"x": [1.0, 2.0, 4.0]}))
+        datasets.load(did)
+        self.assertIn(did, datasets._cache)
+        base = revisions.current("p1", did)
+
+        popped = []
+        orig_cache_pop = datasets.cache_pop
+
+        def spy_cache_pop(ds_id):
+            popped.append(ds_id)
+            return orig_cache_pop(ds_id)
+
+        with patch.object(datasets, "cache_pop", side_effect=spy_cache_pop):
+            revisions.transform("p1", did, base["id"], {
+                "kind": "derive_transform", "source": "x", "target": "x_log",
+                "transform": "log", "parameters": {},
+            })
+        self.assertEqual([did], popped)
+        self.assertNotIn(did, datasets._cache)
+        self.assertIn("x_log", datasets.load(did).columns)
+
+    def test_save_config_enforces_0600_permissions(self):
+        import stat
+        from labdesk import config
+        Path(config.CONF_PATH).write_text("{}", encoding="utf-8")
+        os.chmod(config.CONF_PATH, 0o644)
+        config.save_config(dict(config.CONFIG, ncbi_api_key="secret-token"))
+        self.assertEqual(0o600, stat.S_IMODE(os.stat(config.CONF_PATH).st_mode))
+        self.assertFalse(os.path.exists(config.CONF_PATH + ".tmp"))
+
+        os.remove(config.CONF_PATH)
+        config.save_config(dict(config.CONFIG))
+        self.assertEqual(0o600, stat.S_IMODE(os.stat(config.CONF_PATH).st_mode))
+
+    def test_api_v1_rejects_non_dict_json_bodies_with_400(self):
+        from labdesk.api import create_app
+        did = self.csv_dataset(pd.DataFrame({"x": [1.0, 2.0, 3.0], "g": ["a", "a", "b"]}))
+        db.insert("record", {"id": "rec1", "project_id": "p1", "source": "pubmed",
+                             "source_uid": "1", "title": "Paper", "year": 2024})
+        app = create_app()
+        app.testing = True
+        client = app.test_client()
+
+        endpoints = [
+            ("POST", "/api/v1/projects"),
+            ("PATCH", "/api/v1/projects/p1"),
+            ("POST", f"/api/v1/projects/p1/datasets/{did}/versions"),
+            ("POST", f"/api/v1/projects/p1/datasets/{did}/dictionary-revisions"),
+            ("POST", "/api/v1/projects/p1/analysis/compatible"),
+            ("POST", "/api/v1/projects/p1/analysis/preflight"),
+            ("POST", "/api/v1/projects/p1/analysis-attempts"),
+            ("POST", "/api/v1/projects/p1/exports"),
+            ("POST", "/api/v1/projects/p1/analysis-drafts"),
+            ("POST", "/api/v1/projects/p1/hypothesis-families"),
+            ("POST", "/api/v1/projects/p1/report-snapshots"),
+            ("POST", "/api/v1/projects/p1/records/rec1/report"),
+            ("POST", "/api/v1/projects/p1/studies"),
+            ("POST", "/api/v1/backups/verify"),
+        ]
+        bad_bodies = [
+            {"json": ["not-a-dict"]},
+            {"json": "not-a-dict"},
+            {"json": 123},
+            {"data": "null", "content_type": "application/json"},
+            {"data": "{bad", "content_type": "application/json"},
+        ]
+        for method, url in endpoints:
+            for kwargs in bad_bodies:
+                resp = client.open(url, method=method, **kwargs)
+                self.assertEqual(400, resp.status_code, (method, url, kwargs, resp.get_json()))
+                self.assertEqual("invalid_json", resp.get_json()["error"]["code"])
+
+        empty_ok = client.post("/api/v1/projects/p1/exports")
+        self.assertEqual(201, empty_ok.status_code, empty_ok.get_json())
+
+
 if __name__ == "__main__":
     unittest.main()
